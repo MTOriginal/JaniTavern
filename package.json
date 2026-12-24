@@ -1,0 +1,15 @@
+{
+  "name": "janitavern",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local desktop bridge that connects SillyTavern to JanitorAI through an OpenAI-compatible endpoint.",
+  "type": "module",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2"
+  }
+}

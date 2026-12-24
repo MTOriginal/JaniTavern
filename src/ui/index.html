@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>JaniTavern</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <main class="sheet">
+      <header class="masthead">
+        <h1>JaniTavern</h1>
+        <p class="purpose">Bridges SillyTavern to JanitorAI through a fresh chat for every prompt.</p>
+      </header>
+
+      <section class="block" aria-labelledby="connection-heading">
+        <h2 id="connection-heading">Connection</h2>
+
+        <div class="row">
+          <span class="marker" id="account-marker" aria-hidden="true"></span>
+          <div class="row-text">
+            <p class="row-title" id="account-status">Checking session</p>
+            <p class="row-detail" id="account-detail">Waiting for the JanitorAI window.</p>
+          </div>
+        </div>
+
+        <div class="row">
+          <span class="marker" id="target-marker" aria-hidden="true"></span>
+          <div class="row-text">
+            <p class="row-title" id="target-status">No active chat</p>
+            <p class="row-detail" id="target-detail">Open a character chat in JanitorAI to choose the bot.</p>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="button" class="primary" id="open-janitor">Open JanitorAI</button>
+          <button type="button" class="quiet" id="clear-session">Clear session</button>
+        </div>
+      </section>
+
+      <section class="block" aria-labelledby="endpoint-heading">
+        <h2 id="endpoint-heading">Endpoint</h2>
+
+        <div class="field">
+          <label for="endpoint-url">Base URL for SillyTavern</label>
+          <input id="endpoint-url" type="text" readonly value="http://127.0.0.1:7777/v1" />
+        </div>
+
+        <div class="row-inline">
+          <span class="marker" id="server-marker" aria-hidden="true"></span>
+          <p class="row-detail" id="server-status">Starting local server.</p>
+        </div>
+
+        <form id="settings-form" novalidate>
+          <div class="field">
+            <label for="port">Port</label>
+            <input id="port" name="port" type="number" inputmode="numeric" min="1024" max="65535" step="1" />
+            <p class="hint">Changes on 1024 to 65535 apply after saving and briefly restart the server.</p>
+          </div>
+
+          <div class="field">
+            <label for="api-key">API key (optional)</label>
+            <input id="api-key" name="apiKey" type="text" autocomplete="off" spellcheck="false" placeholder="Leave empty to accept any key" />
+            <p class="hint">When set, requests must send it as a Bearer token or x-api-key header.</p>
+          </div>
+
+          <div class="check">
+            <input id="sync-settings" name="syncGenerationSettings" type="checkbox" />
+            <label for="sync-settings">Apply temperature and max tokens from each SillyTavern request</label>
+          </div>
+
+          <p class="form-error" id="settings-error" role="alert" hidden></p>
+
+          <div class="actions">
+            <button type="submit" class="primary" id="save-settings">Save settings</button>
+            <span class="saved-note" id="saved-note" role="status" aria-live="polite"></span>
+          </div>
+        </form>
+      </section>
+
+      <section class="block" aria-labelledby="activity-heading">
+        <h2 id="activity-heading">Activity</h2>
+        <ol class="log" id="log" aria-live="polite"></ol>
+        <p class="empty-log" id="empty-log">Nothing yet. Events appear here as you connect and send prompts.</p>
+      </section>
+    </main>
+  </body>
+</html>
