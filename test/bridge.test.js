@@ -51,7 +51,7 @@ test('JanitorClient.streamGenerate yields content, thinking, finish and stops on
   assert.equal(calls[0].init.headers.authorization, 'Bearer tok-123');
   assert.equal(calls[0].init.headers.accept, 'text/event-stream');
   assert.equal(calls[0].init.headers['x-app-version'], '10.0.0.264');
-  assert.equal(calls[0].init.headers['x-request-id'], 'user-1');
+  assert.match(calls[0].init.headers['x-request-id'], /^req_[0-9a-f-]{36}$/);
   assert.equal(calls[0].init.body, JSON.stringify({ generateMode: 'NEW' }));
 });
 

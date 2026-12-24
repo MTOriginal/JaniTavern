@@ -16,6 +16,7 @@ let client;
 let bridge;
 let controlWindow = null;
 let janitorWindow = null;
+const janitorContents = new Set();
 let server = null;
 let serverInfo = { running: false, error: null };
 
@@ -37,6 +38,10 @@ function log(level, message) {
   }
 }
 
+function liveJanitorContents() {
+  return [...janitorContents].filter((contents) => !contents.isDestroyed());
+}
+
 function stateSnapshot() {
   const settings = settingsStore.get();
   return {
@@ -44,7 +49,7 @@ function stateSnapshot() {
       ? { signedIn: true, id: account?.id ?? auth.userId ?? null, name: account?.name ?? '', userName: account?.userName ?? '', avatar: account?.avatar ?? null }
       : { signedIn: false },
     target,
-    janitorWindowOpen: Boolean(janitorWindow && !janitorWindow.isDestroyed()),
+    janitorWindowOpen: liveJanitorContents().length > 0,
     server: {
       running: serverInfo.running,
       error: serverInfo.error,
@@ -67,24 +72,43 @@ function broadcastState() {
 }
 
 async function readPageSession() {
-  if (!janitorWindow || janitorWindow.isDestroyed()) return null;
-  const pageUrl = janitorWindow.webContents.getURL();
-  if (!pageUrl.startsWith('https://janitorai.com')) return null;
-  const script = `(() => { try { return localStorage.getItem(${JSON.stringify(SUPABASE_STORAGE_KEY)}); } catch { return null; } })()`;
-  const raw = await janitorWindow.webContents.executeJavaScript(script, false).catch(() => null);
-  if (raw == null) return null;
-  try {
-    const data = JSON.parse(raw);
-    if (!data?.access_token) return null;
-    return {
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token ?? null,
-      expiresAt: typeof data.expires_at === 'number' ? data.expires_at : 0,
-      userId: data.user?.id ?? null,
-    };
-  } catch {
-    return null;
+  const readTokenScript = `(() => {
+    try {
+      const base = localStorage.getItem(${JSON.stringify(SUPABASE_STORAGE_KEY)});
+      if (base != null) return base;
+      // Supabase splits large sessions across numbered keys.
+      const first = localStorage.getItem(${JSON.stringify(`${SUPABASE_STORAGE_KEY}.0`)});
+      if (first == null) return null;
+      let combined = first;
+      for (let i = 1; i < 8; i += 1) {
+        const part = localStorage.getItem(${JSON.stringify(SUPABASE_STORAGE_KEY)} + '.' + i);
+        if (part == null) break;
+        combined += part;
+      }
+      return combined;
+    } catch {
+      return null;
+    }
+  })()`;
+  for (const contents of liveJanitorContents()) {
+    const pageUrl = contents.getURL();
+    if (!pageUrl.startsWith(ORIGIN)) continue;
+    const raw = await contents.executeJavaScript(readTokenScript, false).catch(() => null);
+    if (raw == null) continue;
+    try {
+      const data = JSON.parse(raw);
+      if (!data?.access_token) continue;
+      return {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token ?? null,
+        expiresAt: typeof data.expires_at === 'number' ? data.expires_at : 0,
+        userId: data.user?.id ?? null,
+      };
+    } catch {
+      // Malformed storage is treated as signed out.
+    }
   }
+  return null;
 }
 
 async function refreshAuthToken() {
@@ -158,8 +182,8 @@ async function refreshAccount() {
     };
     accountToken = current.accessToken;
     log('info', `Signed in to JanitorAI as ${account.name || account.userName || account.id}.`);
-    if (janitorWindow && !janitorWindow.isDestroyed()) {
-      await onJanitorNavigate(janitorWindow.webContents.getURL());
+    for (const contents of liveJanitorContents()) {
+      await onJanitorNavigate(contents.getURL());
     }
     broadcastState();
   } catch (err) {
@@ -230,18 +254,6 @@ function createJanitorWindow() {
     },
   });
   const wc = janitorWindow.webContents;
-  wc.on('did-navigate', (_event, url) => {
-    onJanitorNavigate(url);
-    scheduleStatusCheck();
-  });
-  wc.on('did-navigate-in-page', (_event, url) => {
-    onJanitorNavigate(url);
-    scheduleStatusCheck();
-  });
-  wc.on('did-finish-load', () => {
-    onJanitorNavigate(wc.getURL());
-    scheduleStatusCheck(300);
-  });
   wc.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('https://')) {
       return {
@@ -259,6 +271,29 @@ function createJanitorWindow() {
     broadcastState();
   });
   janitorWindow.loadURL(`${ORIGIN}/`);
+  broadcastState();
+}
+
+// Tracks every JanitorAI window (main window and popups) for session reads and route changes.
+function trackJanitorContents(contents) {
+  if (contents.session !== janitorSession) return;
+  janitorContents.add(contents);
+  const handleUrl = (url) => {
+    onJanitorNavigate(url);
+    scheduleStatusCheck();
+  };
+  contents.on('did-navigate', (_event, url) => handleUrl(url));
+  contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+    if (isMainFrame) handleUrl(url);
+  });
+  contents.on('did-finish-load', () => {
+    onJanitorNavigate(contents.getURL());
+    scheduleStatusCheck(300);
+  });
+  contents.once('destroyed', () => {
+    janitorContents.delete(contents);
+    broadcastState();
+  });
   broadcastState();
 }
 
@@ -370,6 +405,7 @@ app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
   settingsStore = new SettingsStore(path.join(app.getPath('userData'), 'settings.json'));
   janitorSession = session.fromPartition(PARTITION);
+  app.on('web-contents-created', (_event, contents) => trackJanitorContents(contents));
   client = new JanitorClient({
     fetch: (url, init) => janitorSession.fetch(url, init),
     getSession: getAuthSession,
@@ -385,7 +421,7 @@ app.whenReady().then(async () => {
   createControlWindow();
   await startServer();
   statusTimer = setInterval(() => {
-    if (janitorWindow && !janitorWindow.isDestroyed()) refreshAccount();
+    if (liveJanitorContents().length > 0) refreshAccount();
   }, 3000);
 
   app.on('activate', () => {

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   APP_VERSION,
   GENERATE_URL,
@@ -152,7 +153,7 @@ export class JanitorClient {
       accept: 'text/event-stream',
       authorization: `Bearer ${session.accessToken}`,
       'content-type': 'application/json',
-      'x-request-id': session.userId ?? '',
+      'x-request-id': `req_${randomUUID()}`,
       'x-app-version': APP_VERSION,
       origin: ORIGIN,
       referer: `${ORIGIN}/`,
