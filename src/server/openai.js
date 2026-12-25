@@ -130,17 +130,139 @@ function hasLocalOrigin(req) {
   }
 }
 
-function generationSettingsPayload(settings) {
-  const generation = settings.janitorConfig?.generation_settings ?? {};
+function formatSetting(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : 'unset';
+}
+
+function formatDuration(ms) {
+  return `${(Math.max(0, ms) / 1000).toFixed(1)} s`;
+}
+
+function formatRequested(temperature, maxTokens) {
+  const parts = [];
+  if (temperature !== undefined && temperature !== null) parts.push(`temperature ${temperature}`);
+  if (maxTokens !== undefined && maxTokens !== null) parts.push(`max tokens ${maxTokens}`);
+  return parts.length ? parts.join(', ') : 'none';
+}
+
+function formatEffective(effective) {
+  return `temperature ${formatSetting(effective?.temperature)}, max tokens ${formatSetting(effective?.maxNewTokens)}`;
+}
+
+function summarizeRoles(messages) {
+  const counts = new Map();
+  for (const message of messages ?? []) {
+    const role = typeof message?.role === 'string' ? message.role : 'unknown';
+    counts.set(role, (counts.get(role) ?? 0) + 1);
+  }
+  const parts = [...counts.entries()].map(([role, count]) => `${role} ${count}`);
+  return `${messages?.length ?? 0} messages (${parts.join(', ')})`;
+}
+
+function sourceLabel(source) {
+  switch (source) {
+    case 'janitorai-profile':
+      return 'JanitorAI profile';
+    case 'janitorai-page':
+      return 'open JanitorAI page';
+    case 'sillytavern-sync':
+      return 'SillyTavern sync';
+    case 'sillytavern-request':
+      return 'SillyTavern request';
+    case 'defaults':
+      return 'JaniTavern default';
+    default:
+      return 'unknown';
+  }
+}
+
+function generationDetails(generation) {
+  if (!generation) return [];
+  const details = [
+    { label: 'Effective temperature', value: `${formatSetting(generation.temperature)} (${sourceLabel(generation.sources?.temperature)})` },
+    { label: 'Effective max tokens', value: `${formatSetting(generation.maxNewTokens)} (${sourceLabel(generation.sources?.maxNewTokens)})` },
+    { label: 'Context length', value: formatSetting(generation.contextLength) },
+  ];
+  if (
+    generation.profile &&
+    (generation.sources?.temperature !== 'janitorai-profile' || generation.sources?.maxNewTokens !== 'janitorai-profile')
+  ) {
+    details.push({
+      label: 'JanitorAI profile',
+      value: `temperature ${formatSetting(generation.profile.temperature)}, max tokens ${formatSetting(generation.profile.maxNewTokens)}`,
+    });
+  }
+  if (
+    generation.requestOverrides &&
+    (generation.requestOverrides.temperature != null || generation.requestOverrides.maxNewTokens != null)
+  ) {
+    details.push({
+      label: 'SillyTavern request settings',
+      value: formatRequested(generation.requestOverrides.temperature, generation.requestOverrides.maxNewTokens),
+    });
+  }
+  return details;
+}
+
+function pickEffective(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.temperature == null && raw.maxNewTokens == null) return null;
   return {
-    ok: true,
-    syncGenerationSettings: Boolean(settings.syncGenerationSettings),
-    temperature: typeof generation.temperature === 'number' ? generation.temperature : null,
-    maxNewTokens: typeof generation.max_new_token === 'number' ? generation.max_new_token : null,
+    temperature: typeof raw.temperature === 'number' ? raw.temperature : null,
+    maxNewTokens: typeof raw.maxNewTokens === 'number' ? raw.maxNewTokens : null,
+    contextLength: typeof raw.contextLength === 'number' ? raw.contextLength : null,
+    source: raw.source === 'janitorai' ? 'janitorai' : raw.source ?? 'janitorai',
   };
 }
 
-export function createOpenAiServer({ bridge, getSettings, updateSettings = null, queue = new SerialQueue(), onLog = () => {} }) {
+function generationSettingsPayload(settings, { effective = null } = {}) {
+  const generation = settings.janitorConfig?.generation_settings ?? {};
+  const localTemperature = typeof generation.temperature === 'number' ? generation.temperature : null;
+  const localMaxNewTokens = typeof generation.max_new_token === 'number' ? generation.max_new_token : null;
+  const localContext = typeof generation.context_length === 'number' ? generation.context_length : null;
+  const resolved = effective
+    ? {
+        temperature: typeof effective.temperature === 'number' ? effective.temperature : null,
+        maxNewTokens: typeof effective.maxNewTokens === 'number' ? effective.maxNewTokens : null,
+        contextLength: typeof effective.contextLength === 'number' ? effective.contextLength : null,
+        source: effective.source ?? 'local',
+      }
+    : { temperature: localTemperature, maxNewTokens: localMaxNewTokens, contextLength: localContext, source: 'local' };
+  return {
+    ok: true,
+    syncGenerationSettings: Boolean(settings.syncGenerationSettings),
+    temperature: localTemperature,
+    maxNewTokens: localMaxNewTokens,
+    effective: resolved,
+  };
+}
+
+function recordEffectiveFromResult(result, channel, onEffective) {
+  const generation = result?.generation;
+  if (!generation) return;
+  onEffective({
+    channel,
+    temperature: generation.temperature,
+    maxNewTokens: generation.maxNewTokens,
+    contextLength: generation.contextLength,
+    profile: generation.profile ?? null,
+    sources: generation.sources ?? null,
+    requestOverrides: generation.requestOverrides ?? null,
+  });
+}
+
+export function createOpenAiServer({
+  bridge,
+  getSettings,
+  updateSettings = null,
+  queue = new SerialQueue(),
+  onLog = () => {},
+  onConsole = () => {},
+  onEffective = () => {},
+  syncGenerationSettings = null,
+  runHelper = null,
+  getEffectiveSettings = null,
+}) {
   const server = http.createServer(async (req, res) => {
     res.setHeader('access-control-allow-origin', '*');
     res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
@@ -167,7 +289,7 @@ export function createOpenAiServer({ bridge, getSettings, updateSettings = null,
           return;
         }
         if (req.method === 'GET') {
-          sendJson(res, 200, generationSettingsPayload(current));
+          sendJson(res, 200, generationSettingsPayload(current, { effective: pickEffective(getEffectiveSettings?.()) }));
           return;
         }
         if (req.method !== 'POST') {
@@ -202,8 +324,97 @@ export function createOpenAiServer({ bridge, getSettings, updateSettings = null,
             },
           },
         });
-        onLog('info', `Generation settings updated from SillyTavern (temperature=${temperature ?? 'unchanged'}, max_tokens=${maxTokens ?? 'unchanged'}).`);
-        sendJson(res, 200, generationSettingsPayload(next));
+
+        let effective = null;
+        let synced = false;
+        let via = null;
+        if (typeof syncGenerationSettings === 'function') {
+          try {
+            const result = await syncGenerationSettings({ temperature, maxTokens });
+            if (result?.effective) {
+              effective = { ...result.effective, source: 'janitorai' };
+              synced = true;
+              via = result.via ?? null;
+            }
+          } catch (err) {
+            onLog('error', `Could not apply generation settings to JanitorAI: ${err.message}`);
+            onConsole({
+              kind: 'error',
+              title: 'Generation settings sync failed',
+              error: err.message,
+              details: [
+                { label: 'SillyTavern requested', value: formatRequested(temperature, maxTokens) },
+                { label: 'Saved in JaniTavern', value: formatEffective(generationSettingsPayload(next).effective) },
+                {
+                  label: 'Effect',
+                  value: 'Chat requests through JaniTavern still use the saved values. JanitorAI page helpers keep the account values until sync succeeds.',
+                },
+              ],
+            });
+            const payload = generationSettingsPayload(next, {
+              effective: pickEffective(getEffectiveSettings?.()),
+            });
+            sendJson(res, 502, {
+              ...payload,
+              ok: false,
+              error: {
+                message: `JaniTavern saved your values for chat requests, but could not apply them to your JanitorAI account: ${err.message}`,
+                type: 'janitor_sync_error',
+                code: 'JANITOR_SYNC_FAILED',
+              },
+            });
+            return;
+          }
+        }
+        if (!effective) {
+          const saved = next.janitorConfig?.generation_settings ?? {};
+          effective = {
+            temperature: temperature ?? (typeof saved.temperature === 'number' ? saved.temperature : null),
+            maxNewTokens: maxTokens ?? (typeof saved.max_new_token === 'number' ? saved.max_new_token : null),
+            contextLength: typeof saved.context_length === 'number' ? saved.context_length : null,
+            source: 'local',
+          };
+        }
+        onLog(
+          'info',
+          `Generation settings from SillyTavern: ${formatEffective(effective)}${synced ? ` (applied to JanitorAI${via === 'open-page' ? ' open page' : ' account'})` : ' (stored locally)'}.`,
+        );
+        onConsole({
+          kind: 'settings',
+          tone: synced ? 'ok' : 'neutral',
+          title: synced ? 'Generation settings synced to JanitorAI' : 'Generation settings saved locally',
+          details: [
+            { label: 'SillyTavern requested', value: formatRequested(temperature, maxTokens) },
+            { label: synced ? 'JanitorAI effective' : 'JaniTavern effective', value: formatEffective(effective) },
+            {
+              label: synced ? 'Applied via' : 'Note',
+              value: synced
+                ? via === 'open-page'
+                  ? 'open JanitorAI page'
+                  : 'JanitorAI account API'
+                : 'JanitorAI was not changed; values apply to JaniTavern requests only.',
+            },
+          ],
+        });
+        sendJson(res, 200, generationSettingsPayload(next, { effective }));
+        return;
+      }
+
+      if (url.pathname === '/jani/helper') {
+        const local = isLoopbackRemote(req) && hasLocalOrigin(req);
+        if (!local) {
+          sendApiError(res, 403, 'Prompt helpers can only be used from SillyTavern on this computer.', { code: 'LOCAL_ONLY' });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/helper.`, { code: 'method_not_allowed' });
+          return;
+        }
+        if (typeof runHelper !== 'function') {
+          sendApiError(res, 503, 'Prompt helpers are not available.', { code: 'HELPER_UNAVAILABLE' });
+          return;
+        }
+        await handleHelper(req, res, { runHelper, queue, onLog, onConsole, onEffective });
         return;
       }
 
@@ -222,7 +433,7 @@ export function createOpenAiServer({ bridge, getSettings, updateSettings = null,
       }
 
       if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
-        await handleChatCompletions(req, res, { bridge, queue, getSettings, onLog });
+        await handleChatCompletions(req, res, { bridge, queue, getSettings, onLog, onConsole, onEffective });
         return;
       }
 
@@ -242,7 +453,118 @@ function isAuthorized(req, apiKey) {
   return supplied === apiKey;
 }
 
-async function handleChatCompletions(req, res, { bridge, queue, getSettings, onLog }) {
+async function handleHelper(req, res, { runHelper, queue, onLog, onConsole, onEffective }) {
+  const body = await readJsonBody(req);
+  const action = body.action === 'enhance' || body.action === 'write' ? body.action : null;
+  const draft = typeof body.draft === 'string' ? body.draft : '';
+  if (!action) {
+    sendApiError(res, 400, '`action` must be "enhance" or "write".', { code: 'INVALID_HELPER_ACTION' });
+    return;
+  }
+  if (!draft.trim()) {
+    sendApiError(res, 400, 'Provide the message box text in `draft`.', { code: 'EMPTY_DRAFT' });
+    return;
+  }
+  const actionLabel = action === 'enhance' ? 'Enhance my draft' : 'Write something for me';
+  const abort = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) abort.abort();
+  });
+  const startedAt = Date.now();
+  onConsole({
+    kind: 'helper-prompt',
+    title: `Helper request: ${actionLabel}`,
+    prompt: draft,
+    details: [
+      { label: 'Channel', value: 'JanitorAI page helper' },
+      { label: 'Action', value: actionLabel },
+    ],
+  });
+  try {
+    const result = await queue.run(() => runHelper({ action, draft, signal: abort.signal }), abort.signal);
+    if (abort.signal.aborted) return;
+    const text = typeof result?.text === 'string' ? result.text.trim() : '';
+    if (!text) {
+      throw new BridgeError('JanitorAI finished the helper but returned an empty message.', {
+        code: 'EMPTY_HELPER_RESULT',
+        status: 502,
+      });
+    }
+    const generation = result.generation ?? null;
+    const durationMs = result.durationMs ?? Date.now() - startedAt;
+    onConsole({
+      kind: 'helper-result',
+      tone: 'ok',
+      title: `Helper result kept: ${actionLabel}`,
+      reply: text,
+      details: [
+        { label: 'Duration', value: formatDuration(durationMs) },
+        { label: 'Action', value: actionLabel },
+        ...(result.chatId ? [{ label: 'JanitorAI chat', value: String(result.chatId) }] : []),
+        ...(result.personaName ? [{ label: 'Persona', value: String(result.personaName) }] : []),
+        ...(generation
+          ? [
+              { label: 'Effective temperature', value: formatSetting(generation.temperature) },
+              { label: 'Effective max tokens', value: formatSetting(generation.maxNewTokens) },
+              { label: 'Context length', value: formatSetting(generation.contextLength) },
+              { label: 'Settings source', value: 'Open JanitorAI page at generation time' },
+            ]
+          : [{ label: 'Settings source', value: 'JanitorAI page (settings unavailable)' }]),
+        { label: 'Keep', value: 'Clicked; result read from the JanitorAI composer' },
+      ],
+    });
+    if (generation && (generation.temperature != null || generation.maxNewTokens != null)) {
+      onEffective({
+        channel: 'helper',
+        temperature: generation.temperature,
+        maxNewTokens: generation.maxNewTokens,
+        contextLength: generation.contextLength,
+        profile: null,
+        sources: { temperature: 'janitorai-page', maxNewTokens: 'janitorai-page', contextLength: 'janitorai-page' },
+        requestOverrides: null,
+      });
+    }
+    onLog('info', `Helper "${actionLabel}" returned ${text.length} chars from JanitorAI${result.chatId ? ` (chat ${result.chatId})` : ''}.`);
+    sendJson(res, 200, {
+      ok: true,
+      action,
+      text,
+      chatId: result.chatId ?? null,
+      generation: generation
+        ? {
+            temperature: generation.temperature ?? null,
+            maxNewTokens: generation.maxNewTokens ?? null,
+            contextLength: generation.contextLength ?? null,
+          }
+        : null,
+      durationMs,
+    });
+  } catch (err) {
+    if (abort.signal.aborted || err?.name === 'AbortError') {
+      onLog('info', `Helper "${actionLabel}" was cancelled.`);
+      onConsole({
+        kind: 'notice',
+        title: `Helper cancelled: ${actionLabel}`,
+        details: [{ label: 'Action', value: actionLabel }],
+      });
+      return;
+    }
+    onLog('error', `Helper "${actionLabel}" failed: ${err.message}`);
+    onConsole({
+      kind: 'error',
+      title: `Helper failed: ${actionLabel}`,
+      error: err.message,
+      details: [
+        { label: 'Action', value: actionLabel },
+        { label: 'Duration', value: formatDuration(Date.now() - startedAt) },
+      ],
+    });
+    const payload = publicErrorPayload(err);
+    sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+  }
+}
+
+async function handleChatCompletions(req, res, { bridge, queue, getSettings, onLog, onConsole, onEffective }) {
   const body = await readJsonBody(req);
   if (!Array.isArray(body.messages)) {
     sendApiError(res, 400, '`messages` must be an array.');
@@ -270,6 +592,19 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
 
   const completionId = `chatcmpl-${randomUUID().replaceAll('-', '')}`;
   const created = Math.floor(Date.now() / 1000);
+  const startedAt = Date.now();
+  onConsole({
+    kind: 'prompt',
+    title: 'Prompt sent to JanitorAI',
+    prompt,
+    details: [
+      { label: 'Channel', value: 'SillyTavern chat completion' },
+      { label: 'Model', value: model },
+      { label: 'Response mode', value: stream ? 'streamed' : 'complete' },
+      { label: 'Messages in request', value: summarizeRoles(body.messages) },
+      { label: 'Requested settings', value: formatRequested(overrides.temperature, overrides.maxNewTokens) },
+    ],
+  });
 
   if (stream) {
     res.writeHead(200, {
@@ -306,6 +641,25 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
         abort.signal,
       );
       if (abort.signal.aborted) return;
+      const details = [
+        { label: 'Duration', value: formatDuration(Date.now() - startedAt) },
+        { label: 'Finish reason', value: result.finishReason },
+        ...(result.chatId ? [{ label: 'JanitorAI chat', value: String(result.chatId) }] : []),
+        ...(result.characterName ? [{ label: 'Bot', value: String(result.characterName) }] : []),
+        ...(result.personaName ? [{ label: 'Persona', value: String(result.personaName) }] : []),
+        ...generationDetails(result.generation),
+        ...(result.generationRequestId ? [{ label: 'Generation request', value: String(result.generationRequestId) }] : []),
+        ...(result.modelVersion ? [{ label: 'Model version', value: String(result.modelVersion) }] : []),
+      ];
+      onConsole({
+        kind: 'reply',
+        tone: 'ok',
+        title: `JanitorAI reply${result.characterName ? ` from ${result.characterName}` : ''}`,
+        reply: result.content,
+        ...(result.thinking ? { thinking: result.thinking } : {}),
+        details,
+      });
+      recordEffectiveFromResult(result, 'chat', onEffective);
       if (!sawDelta) {
         for (const piece of splitForStream(result.content)) sendDelta(piece);
       }
@@ -330,8 +684,25 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
     } catch (err) {
       if (abort.signal.aborted) {
         onLog('info', 'Client disconnected; generation aborted.');
+        onConsole({
+          kind: 'notice',
+          title: 'Generation cancelled',
+          details: [
+            { label: 'Channel', value: 'SillyTavern chat completion' },
+            { label: 'Duration', value: formatDuration(Date.now() - startedAt) },
+          ],
+        });
       } else {
         onLog('error', `Generation failed: ${err.message}`);
+        onConsole({
+          kind: 'error',
+          title: 'Generation failed',
+          error: err.message,
+          details: [
+            { label: 'Channel', value: 'SillyTavern chat completion' },
+            { label: 'Duration', value: formatDuration(Date.now() - startedAt) },
+          ],
+        });
         writeEvent(res, { error: publicErrorPayload(err) });
         writeEvent(res, '[DONE]');
       }
@@ -348,6 +719,25 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
       abort.signal,
     );
     if (abort.signal.aborted) return;
+    const details = [
+      { label: 'Duration', value: formatDuration(Date.now() - startedAt) },
+      { label: 'Finish reason', value: result.finishReason },
+      ...(result.chatId ? [{ label: 'JanitorAI chat', value: String(result.chatId) }] : []),
+      ...(result.characterName ? [{ label: 'Bot', value: String(result.characterName) }] : []),
+      ...(result.personaName ? [{ label: 'Persona', value: String(result.personaName) }] : []),
+      ...generationDetails(result.generation),
+      ...(result.generationRequestId ? [{ label: 'Generation request', value: String(result.generationRequestId) }] : []),
+      ...(result.modelVersion ? [{ label: 'Model version', value: String(result.modelVersion) }] : []),
+    ];
+    onConsole({
+      kind: 'reply',
+      tone: 'ok',
+      title: `JanitorAI reply${result.characterName ? ` from ${result.characterName}` : ''}`,
+      reply: result.content,
+      ...(result.thinking ? { thinking: result.thinking } : {}),
+      details,
+    });
+    recordEffectiveFromResult(result, 'chat', onEffective);
     sendJson(res, 200, {
       id: completionId,
       object: 'chat.completion',
@@ -363,8 +753,27 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
       usage: usageFor(prompt, result.content),
     });
   } catch (err) {
-    if (abort.signal.aborted) return;
+    if (abort.signal.aborted) {
+      onConsole({
+        kind: 'notice',
+        title: 'Generation cancelled',
+        details: [
+          { label: 'Channel', value: 'SillyTavern chat completion' },
+          { label: 'Duration', value: formatDuration(Date.now() - startedAt) },
+        ],
+      });
+      return;
+    }
     onLog('error', `Generation failed: ${err.message}`);
+    onConsole({
+      kind: 'error',
+      title: 'Generation failed',
+      error: err.message,
+      details: [
+        { label: 'Channel', value: 'SillyTavern chat completion' },
+        { label: 'Duration', value: formatDuration(Date.now() - startedAt) },
+      ],
+    });
     const payload = publicErrorPayload(err);
     sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
   }

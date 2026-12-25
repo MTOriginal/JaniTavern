@@ -1,21 +1,26 @@
-import { app, BrowserWindow, Menu, ipcMain, session } from 'electron';
+import { app, BrowserWindow, Menu, clipboard, ipcMain, session } from 'electron';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SettingsStore } from './config.js';
 import { JanitorClient } from './janitor/client.js';
-import { Bridge } from './bridge.js';
+import { Bridge, BridgeError } from './bridge.js';
 import { createOpenAiServer } from './server/openai.js';
 import { ORIGIN, SUPABASE_ANON_KEY, SUPABASE_STORAGE_KEY, SUPABASE_URL } from './janitor/constants.js';
 import { sessionFromCookies, sessionFromJson } from './janitor/session.js';
 import { lanUrls } from './network.js';
+import { createConsoleStore } from './console.js';
+import { redactText } from './lib/redact.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PARTITION = 'persist:janitorai';
+const HELPER_TIMEOUT_MS = 120000;
+const EFFECTIVE_REFRESH_MS = 12000;
 
 let settingsStore;
 let janitorSession;
 let client;
 let bridge;
+let consoleStore;
 let controlWindow = null;
 let janitorWindow = null;
 const janitorContents = new Set();
@@ -31,8 +36,21 @@ let logs = [];
 let statusTimer = null;
 let statusScheduled = null;
 
+const EMPTY_ACCOUNT_GENERATION = {
+  temperature: null,
+  maxNewTokens: null,
+  contextLength: null,
+  source: null,
+  checkedAt: null,
+  error: null,
+};
+let effectiveAccount = { ...EMPTY_ACCOUNT_GENERATION };
+let lastUsedGeneration = null;
+let effectiveRefreshAt = 0;
+let effectiveRefreshInFlight = null;
+
 function log(level, message) {
-  const line = { at: Date.now(), level, message };
+  const line = { at: Date.now(), level, message: redactText(String(message)) };
   logs.push(line);
   if (logs.length > 300) logs.splice(0, logs.length - 300);
   if (controlWindow && !controlWindow.isDestroyed()) {
@@ -42,6 +60,26 @@ function log(level, message) {
 
 function liveJanitorContents() {
   return [...janitorContents].filter((contents) => !contents.isDestroyed());
+}
+
+function numberOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function localGenerationSettings(settings) {
+  const generation = settings.janitorConfig?.generation_settings ?? {};
+  return {
+    temperature: numberOrNull(generation.temperature),
+    maxNewTokens: numberOrNull(generation.max_new_token),
+  };
 }
 
 function stateSnapshot() {
@@ -67,6 +105,12 @@ function stateSnapshot() {
       allowLan: Boolean(settings.allowLan),
       syncGenerationSettings: Boolean(settings.syncGenerationSettings),
     },
+    generation: {
+      syncEnabled: Boolean(settings.syncGenerationSettings),
+      local: localGenerationSettings(settings),
+      account: { ...effectiveAccount },
+      lastUsed: lastUsedGeneration ? { ...lastUsedGeneration } : null,
+    },
   };
 }
 
@@ -74,6 +118,53 @@ function broadcastState() {
   if (controlWindow && !controlWindow.isDestroyed()) {
     controlWindow.webContents.send('state:update', stateSnapshot());
   }
+}
+
+function resetGenerationState() {
+  effectiveAccount = { ...EMPTY_ACCOUNT_GENERATION };
+  lastUsedGeneration = null;
+  effectiveRefreshAt = 0;
+  effectiveRefreshInFlight = null;
+}
+
+function updateAccountGeneration(generation, source = 'janitorai', { forceBroadcast = false } = {}) {
+  if (!generation || typeof generation !== 'object') return;
+  const next = {
+    temperature: numberOrNull(generation.temperature),
+    maxNewTokens: numberOrNull(generation.max_new_token ?? generation.maxNewTokens),
+    contextLength: numberOrNull(generation.context_length ?? generation.contextLength),
+    source,
+    checkedAt: Date.now(),
+    error: null,
+  };
+  const changed =
+    next.temperature !== effectiveAccount.temperature ||
+    next.maxNewTokens !== effectiveAccount.maxNewTokens ||
+    next.contextLength !== effectiveAccount.contextLength ||
+    next.source !== effectiveAccount.source ||
+    next.error !== effectiveAccount.error;
+  effectiveAccount = next;
+  if (changed || forceBroadcast) broadcastState();
+}
+
+function generationFromApiSettings(apiSettings) {
+  const generation = apiSettings?.settings?.generation_settings ?? apiSettings?.legacy_config?.generation_settings;
+  return generation && typeof generation === 'object' ? generation : null;
+}
+
+function handleEffectiveGeneration(info) {
+  if (!info || typeof info !== 'object') return;
+  lastUsedGeneration = {
+    temperature: numberOrNull(info.temperature),
+    maxNewTokens: numberOrNull(info.maxNewTokens),
+    contextLength: numberOrNull(info.contextLength),
+    at: Date.now(),
+    channel: info.channel ?? 'chat',
+    sources: info.sources ?? null,
+    requestOverrides: info.requestOverrides ?? null,
+  };
+  if (info.profile) updateAccountGeneration(info.profile, 'janitorai', { forceBroadcast: false });
+  broadcastState();
 }
 
 let lastBrowserSession = null;
@@ -118,6 +209,74 @@ const READ_ACTIVE_PERSONA_SCRIPT = `(() => {
     return { ok: false };
   }
 })()`;
+
+function findReactStoreScript() {
+  return `
+    const findStores = () => {
+      let userStore = null;
+      let chatStore = null;
+      const anchors = [
+        document.querySelector('[data-chat-composer]'),
+        document.querySelector('button[aria-label$="Commands"]'),
+        document.querySelector('#root'),
+        document.body,
+      ].filter(Boolean);
+      for (const anchor of anchors) {
+        const fiberKey = Object.keys(anchor).find((key) => key.startsWith('__reactFiber$'));
+        let fiber = fiberKey ? anchor[fiberKey] : null;
+        for (let depth = 0; fiber && depth < 60; depth += 1, fiber = fiber.return) {
+          const props = fiber.memoizedProps;
+          if (!props || typeof props !== 'object') continue;
+          if (!userStore && props.userStore && typeof props.userStore === 'object') userStore = props.userStore;
+          if (!chatStore && props.chatStore && typeof props.chatStore === 'object') chatStore = props.chatStore;
+          if (userStore && chatStore) break;
+        }
+        if (userStore && chatStore) break;
+      }
+      return { userStore, chatStore };
+    };
+  `;
+}
+
+const READ_PAGE_GENERATION_SCRIPT = `(() => {
+  try {
+    ${findReactStoreScript()}
+    const { userStore } = findStores();
+    const generation = userStore?.config?.generation_settings;
+    if (!generation) return { ok: false };
+    return {
+      ok: true,
+      temperature: typeof generation.temperature === 'number' ? generation.temperature : null,
+      max_new_token: typeof generation.max_new_token === 'number' ? generation.max_new_token : null,
+      context_length: typeof generation.context_length === 'number' ? generation.context_length : null,
+    };
+  } catch {
+    return { ok: false };
+  }
+})()`;
+
+function liveUpdateGenerationScript(patch) {
+  return `(async () => {
+    const patch = ${JSON.stringify(patch)};
+    try {
+      ${findReactStoreScript()}
+      const { userStore } = findStores();
+      if (!userStore || typeof userStore.forceUpdateConfig !== 'function' || !userStore.profile?.id) {
+        return { ok: false, reason: 'no-store' };
+      }
+      const accepted = await userStore.forceUpdateConfig({ generation_settings: patch }, userStore.profile.id);
+      const generation = userStore.config?.generation_settings ?? {};
+      return {
+        ok: Boolean(accepted),
+        temperature: typeof generation.temperature === 'number' ? generation.temperature : null,
+        maxNewTokens: typeof generation.max_new_token === 'number' ? generation.max_new_token : null,
+        contextLength: typeof generation.context_length === 'number' ? generation.context_length : null,
+      };
+    } catch (error) {
+      return { ok: false, reason: String(error?.message || error) };
+    }
+  })()`;
+}
 
 async function resolvePagePersona(pageTarget) {
   for (const contents of liveJanitorContents()) {
@@ -219,6 +378,383 @@ async function getAuthSession() {
   return auth?.accessToken ? auth : null;
 }
 
+async function refreshEffectiveAccountSettings(force = false) {
+  if (!auth?.accessToken) return null;
+  const now = Date.now();
+  if (!force && now - effectiveRefreshAt < EFFECTIVE_REFRESH_MS) return effectiveAccount;
+  if (effectiveRefreshInFlight) return effectiveRefreshInFlight;
+  effectiveRefreshAt = now;
+  effectiveRefreshInFlight = (async () => {
+    try {
+      const apiSettings = await client.getApiSettings();
+      let generation = generationFromApiSettings(apiSettings);
+      if (!generation) {
+        const raw = await client.getProfile();
+        const profile = raw && typeof raw === 'object' && raw.id == null && raw.profile ? raw.profile : raw;
+        generation = profile?.config?.generation_settings ?? null;
+      }
+      if (generation) updateAccountGeneration(generation, 'janitorai', { forceBroadcast: force });
+    } catch (err) {
+      const previousError = effectiveAccount.error;
+      const message = err?.message || 'Could not read JanitorAI generation settings.';
+      effectiveAccount = { ...effectiveAccount, error: message, checkedAt: Date.now() };
+      if (previousError !== message) {
+        log('debug', `Could not read JanitorAI generation settings: ${message}`);
+        broadcastState();
+      }
+    } finally {
+      effectiveRefreshInFlight = null;
+    }
+    return effectiveAccount;
+  })();
+  return effectiveRefreshInFlight;
+}
+
+async function syncGenerationSettingsToJanitor({ temperature, maxTokens } = {}) {
+  const patch = {};
+  if (typeof temperature === 'number' && Number.isFinite(temperature)) patch.temperature = temperature;
+  if (typeof maxTokens === 'number' && Number.isInteger(maxTokens)) patch.max_new_token = maxTokens;
+  if (Object.keys(patch).length === 0) return null;
+
+  const currentSession = await getAuthSession();
+  if (!currentSession?.accessToken) {
+    throw new Error('Not signed in to JanitorAI. Sign in through the JanitorAI window, then try Sync now.');
+  }
+
+  let liveResult = null;
+  for (const contents of liveJanitorContents()) {
+    if (!contents.getURL().startsWith(ORIGIN)) continue;
+    const result = await withTimeout(
+      contents.executeJavaScript(liveUpdateGenerationScript(patch), false),
+      8000,
+      'The open JanitorAI page did not respond.',
+    ).catch((err) => ({
+      ok: false,
+      reason: err.message,
+    }));
+    if (result?.ok) {
+      liveResult = result;
+      break;
+    }
+  }
+
+  let effectiveGeneration = null;
+  let via = 'api';
+  if (liveResult) {
+    via = 'open-page';
+    effectiveGeneration = {
+      temperature: liveResult.temperature,
+      max_new_token: liveResult.maxNewTokens,
+      context_length: liveResult.contextLength,
+    };
+    if (!Number.isFinite(effectiveGeneration.temperature) || !Number.isFinite(effectiveGeneration.max_new_token)) {
+      const apiSettings = await client.getApiSettings().catch(() => null);
+      effectiveGeneration = generationFromApiSettings(apiSettings) ?? effectiveGeneration;
+    }
+  } else {
+    const response = await client.updateApiSettings({ generation_settings: patch });
+    effectiveGeneration = generationFromApiSettings(response);
+    if (!effectiveGeneration) {
+      const apiSettings = await client.getApiSettings().catch(() => null);
+      effectiveGeneration = generationFromApiSettings(apiSettings);
+    }
+  }
+  if (!effectiveGeneration) {
+    throw new Error('JanitorAI accepted the settings change but did not return effective generation settings.');
+  }
+  effectiveRefreshAt = Date.now();
+  updateAccountGeneration(effectiveGeneration, 'janitorai', { forceBroadcast: true });
+  return {
+    effective: {
+      temperature: numberOrNull(effectiveGeneration.temperature),
+      maxNewTokens: numberOrNull(effectiveGeneration.max_new_token),
+      contextLength: numberOrNull(effectiveGeneration.context_length),
+    },
+    via,
+  };
+}
+
+function findHelperContents() {
+  const candidates = liveJanitorContents().filter((contents) => {
+    try {
+      const url = new URL(contents.getURL());
+      return url.origin === ORIGIN && /^\/chats\/[^/]+\/?$/.test(url.pathname);
+    } catch {
+      return false;
+    }
+  });
+  if (candidates.length === 0) return null;
+  if (target?.chatId != null) {
+    const matching = candidates.find((contents) => {
+      try {
+        const url = new URL(contents.getURL());
+        return decodeURIComponent(url.pathname.split('/')[2] ?? '') === String(target.chatId);
+      } catch {
+        return false;
+      }
+    });
+    if (matching) return matching;
+  }
+  return candidates[0];
+}
+
+function helperStartScript(label, draft) {
+  return `(async () => {
+    const label = ${JSON.stringify(label)};
+    const draft = ${JSON.stringify(draft)};
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const textarea = document.querySelector('[data-chat-composer] textarea') || document.querySelector('textarea');
+    if (!textarea) return { ok: false, code: 'NO_COMPOSER', message: 'The open JanitorAI page has no chat composer. Open a character chat and try again.' };
+    const originalValue = textarea.value;
+    const setValue = (value) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(textarea, value);
+      textarea.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+    };
+    const restore = () => { try { setValue(originalValue); } catch {} };
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    const findButton = (text) => [...document.querySelectorAll('button')].find((b) => visible(b) && (b.innerText || '').trim() === text);
+    if (findButton('Keep') || findButton('Stop')) {
+      return { ok: false, code: 'BUSY', message: 'JanitorAI is already generating in the open chat. Wait for it to finish, then try again.' };
+    }
+    setValue(draft);
+    await sleep(320);
+    const findMenu = () => [...document.querySelectorAll('[role="dialog"], [id^="popover-content"]')].find((el) => visible(el) && (el.getAttribute('aria-label') || '').toLowerCase().startsWith('commands'));
+    const findCommands = () => document.querySelector('[data-chat-composer] button[aria-label$="Commands"]') || [...document.querySelectorAll('button')].find((b) => /commands$/i.test(b.getAttribute('aria-label') || ''));
+    const closeMenu = () => {
+      if (!findMenu()) return;
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+    };
+    const target = label.toLowerCase();
+    const findItem = () => {
+      const menu = findMenu();
+      if (!menu) return null;
+      const hasLabel = (button) => [...button.querySelectorAll('span')].some((span) => span.childElementCount === 0 && span.textContent.trim().toLowerCase() === target);
+      const buttons = [...menu.querySelectorAll('button')];
+      return buttons.find(hasLabel) || buttons.find((b) => (b.innerText || '').trim().split('\\n')[0].trim().toLowerCase() === target);
+    };
+    let menu = findMenu();
+    if (!menu) {
+      const commands = findCommands();
+      if (!commands) { restore(); return { ok: false, code: 'NO_COMMANDS', message: 'Could not find the Commands button on the open JanitorAI page.' }; }
+      if (commands.disabled) { restore(); return { ok: false, code: 'BUSY', message: 'JanitorAI is busy in the open chat. Wait for the current action to finish, then try again.' }; }
+      commands.click();
+      for (let i = 0; i < 25 && !menu; i += 1) { await sleep(80); menu = findMenu(); }
+    }
+    if (!menu) { restore(); return { ok: false, code: 'NO_MENU', message: 'The JanitorAI Commands menu did not open. Try again once the chat is ready.' }; }
+    let item = null;
+    for (let attempt = 0; attempt < 4 && !item; attempt += 1) {
+      for (let i = 0; i < 15 && !item; i += 1) { item = findItem(); if (!item) await sleep(80); }
+      if (item) break;
+      closeMenu();
+      await sleep(300);
+      const commands = findCommands();
+      if (!commands || commands.disabled) break;
+      commands.click();
+      for (let i = 0; i < 20 && !findMenu(); i += 1) await sleep(80);
+    }
+    if (!item) { restore(); closeMenu(); return { ok: false, code: 'NO_ACTION', message: 'The open JanitorAI Commands menu does not offer "' + label + '".' }; }
+    if (item.disabled) { restore(); return { ok: false, code: 'BUSY', message: 'JanitorAI is busy or this helper is unavailable in the open chat.' }; }
+    item.click();
+    return { ok: true, originalValue };
+  })()`;
+}
+
+const HELPER_STATUS_SCRIPT = `(() => {
+  const visible = (el) => !!el && el.getClientRects().length > 0;
+  const buttons = [...document.querySelectorAll('button')].filter(visible);
+  const keep = buttons.some((b) => (b.innerText || '').trim() === 'Keep');
+  const stop = buttons.some((b) => (b.innerText || '').trim() === 'Stop');
+  const alerts = [...document.querySelectorAll('[role="alert"], [class*="toast"]')]
+    .filter(visible)
+    .map((el) => (el.innerText || '').trim())
+    .filter(Boolean)
+    .slice(0, 2);
+  const textarea = document.querySelector('[data-chat-composer] textarea') || document.querySelector('textarea');
+  return { ok: true, keep, stop, valueLength: textarea ? textarea.value.length : -1, alerts };
+})()`;
+
+const HELPER_KEEP_SCRIPT = `(async () => {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const visible = (el) => !!el && el.getClientRects().length > 0;
+  const findKeep = () => [...document.querySelectorAll('button')].find((b) => visible(b) && (b.innerText || '').trim() === 'Keep');
+  let keep = findKeep();
+  if (!keep) return { ok: false, code: 'NO_KEEP', message: 'The Keep button disappeared before the result could be saved.' };
+  keep.click();
+  for (let i = 0; i < 12 && findKeep(); i += 1) await sleep(120);
+  if (findKeep()) {
+    keep = findKeep();
+    keep.click();
+    for (let i = 0; i < 12 && findKeep(); i += 1) await sleep(120);
+  }
+  const textarea = document.querySelector('[data-chat-composer] textarea') || document.querySelector('textarea');
+  let userStore = null;
+  let chatStore = null;
+  ${findReactStoreScript()}
+  const stores = findStores();
+  userStore = stores.userStore;
+  chatStore = stores.chatStore;
+  const generation = userStore?.config?.generation_settings ?? null;
+  const chatInfo = chatStore?.chatInfo?.chat ?? null;
+  return {
+    ok: true,
+    text: textarea ? textarea.value : '',
+    keepVisible: Boolean(findKeep()),
+    chatId: chatInfo?.id != null ? String(chatInfo.id) : null,
+    personaName: chatStore?.activePersona?.name ?? null,
+    generation: generation ? {
+      temperature: typeof generation.temperature === 'number' ? generation.temperature : null,
+      maxNewTokens: typeof generation.max_new_token === 'number' ? generation.max_new_token : null,
+      contextLength: typeof generation.context_length === 'number' ? generation.context_length : null,
+    } : null,
+  };
+})()`;
+
+function helperCancelScript(originalValue) {
+  return `(async () => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    const findButton = (text) => [...document.querySelectorAll('button')].find((b) => visible(b) && (b.innerText || '').trim() === text);
+    const stop = findButton('Stop');
+    if (stop) { try { stop.click(); } catch {} await sleep(350); }
+    const discard = findButton('Discard');
+    if (discard) { try { discard.click(); } catch {} await sleep(200); }
+    const textarea = document.querySelector('[data-chat-composer] textarea') || document.querySelector('textarea');
+    if (textarea) {
+      const originalValue = ${JSON.stringify(originalValue)};
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(textarea, originalValue);
+      textarea.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: originalValue }));
+    }
+    return { ok: true };
+  })()`;
+}
+
+async function runPageHelper({ action, draft, signal } = {}) {
+  if (action !== 'enhance' && action !== 'write') {
+    throw new BridgeError('Unknown prompt helper action.', { code: 'INVALID_HELPER_ACTION', status: 400 });
+  }
+  if (typeof draft !== 'string' || !draft.trim()) {
+    throw new BridgeError('Write some text in the SillyTavern message box first.', { code: 'EMPTY_DRAFT', status: 400 });
+  }
+  const label = action === 'enhance' ? 'Enhance my draft' : 'Write something for me';
+  const contents = findHelperContents();
+  if (!contents) {
+    throw new BridgeError(
+      'Open a character chat in the JanitorAI window before using this helper.',
+      { code: 'NO_JANI_PAGE', status: 409 },
+    );
+  }
+  const started = await contents
+    .executeJavaScript(helperStartScript(label, draft), false)
+    .catch((err) => ({ ok: false, code: 'PAGE_SCRIPT_ERROR', message: `Could not control the JanitorAI page: ${err.message}` }));
+  if (!started?.ok) {
+    throw new BridgeError(started?.message || 'Could not start the JanitorAI helper.', {
+      code: started?.code ?? 'HELPER_START_FAILED',
+      status: started?.code === 'BUSY' ? 409 : 502,
+    });
+  }
+
+  const startedAt = Date.now();
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned || contents.isDestroyed()) return;
+    cleaned = true;
+    await contents
+      .executeJavaScript(helperCancelScript(started.originalValue ?? draft), false)
+      .catch(() => {});
+  };
+
+  try {
+    let sawStop = false;
+    let quietSince = null;
+    for (;;) {
+      if (signal?.aborted) {
+        const aborted = new Error('Aborted');
+        aborted.name = 'AbortError';
+        throw aborted;
+      }
+      if (contents.isDestroyed()) {
+        throw new BridgeError('The JanitorAI window closed while the helper was running.', { code: 'PAGE_CLOSED', status: 409 });
+      }
+      if (Date.now() - startedAt > HELPER_TIMEOUT_MS) {
+        throw new BridgeError(
+          `JanitorAI did not finish the helper within ${Math.round(HELPER_TIMEOUT_MS / 1000)} seconds.`,
+          { code: 'HELPER_TIMEOUT', status: 504 },
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (signal?.aborted || contents.isDestroyed()) continue;
+
+      const status = await contents.executeJavaScript(HELPER_STATUS_SCRIPT, false).catch((err) => ({
+        ok: false,
+        message: err.message,
+      }));
+      if (!status?.ok) {
+        if (contents.isDestroyed()) continue;
+        throw new BridgeError(
+          `Could not read the JanitorAI page while the helper was running: ${status?.message ?? 'unknown error'}`,
+          { code: 'HELPER_STATUS_FAILED', status: 502 },
+        );
+      }
+      if (status.keep) {
+        const kept = await contents.executeJavaScript(HELPER_KEEP_SCRIPT, false).catch((err) => ({
+          ok: false,
+          code: 'KEEP_FAILED',
+          message: err.message,
+        }));
+        if (!kept?.ok) {
+          throw new BridgeError(kept?.message || 'Could not click Keep on the JanitorAI helper result.', {
+            code: kept?.code ?? 'KEEP_FAILED',
+            status: 502,
+          });
+        }
+        if (kept.keepVisible) {
+          throw new BridgeError('The Keep button did not close after clicking it. Check the JanitorAI window.', {
+            code: 'KEEP_NOT_REGISTERED',
+            status: 502,
+          });
+        }
+        const text = String(kept.text ?? '').trim();
+        if (!text) {
+          throw new BridgeError('JanitorAI finished the helper but the message was empty.', {
+            code: 'EMPTY_HELPER_RESULT',
+            status: 502,
+          });
+        }
+        return {
+          text,
+          action,
+          chatId: kept.chatId ?? target?.chatId ?? null,
+          characterName: target?.characterName ?? '',
+          personaName: kept.personaName ?? null,
+          generation: kept.generation ?? null,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+      if (status.stop) {
+        sawStop = true;
+        quietSince = null;
+      } else if (sawStop) {
+        if (quietSince == null) {
+          quietSince = Date.now();
+        } else if (Date.now() - quietSince > 1200) {
+          const alert = status.alerts?.[0];
+          throw new BridgeError(
+            alert ? `JanitorAI helper failed: ${alert}` : 'JanitorAI stopped the helper without returning a result.',
+            { code: alert ? 'HELPER_ERROR' : 'HELPER_FAILED', status: 502 },
+          );
+        }
+      } else if (Date.now() - startedAt > 1500 && status.alerts?.length) {
+        throw new BridgeError(`JanitorAI helper failed: ${status.alerts[0]}`, { code: 'HELPER_ERROR', status: 502 });
+      }
+    }
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+}
+
 async function refreshAccount() {
   if (accountRefreshInFlight) return;
   accountRefreshInFlight = true;
@@ -229,6 +765,7 @@ async function refreshAccount() {
         account = null;
         accountToken = null;
         target = null;
+        resetGenerationState();
         log('info', 'Signed out of JanitorAI.');
         broadcastState();
       }
@@ -245,10 +782,14 @@ async function refreshAccount() {
       avatar: profile.avatar ?? null,
     };
     accountToken = current.accessToken;
+    if (profile.config?.generation_settings) {
+      updateAccountGeneration(profile.config.generation_settings, 'janitorai', { forceBroadcast: false });
+    }
     log('info', `Signed in to JanitorAI as ${account.name || account.userName || account.id}.`);
     for (const contents of liveJanitorContents()) {
       await onJanitorNavigate(contents.getURL());
     }
+    await refreshEffectiveAccountSettings(true);
     broadcastState();
   } catch (err) {
     log('debug', `Account check: ${err.message}`);
@@ -365,13 +906,13 @@ function trackJanitorContents(contents) {
 
 function createControlWindow() {
   controlWindow = new BrowserWindow({
-    width: 480,
-    height: 760,
-    minWidth: 380,
-    minHeight: 560,
+    width: 560,
+    height: 820,
+    minWidth: 400,
+    minHeight: 600,
     title: 'JaniTavern',
     autoHideMenuBar: true,
-    backgroundColor: '#f4efe6',
+    backgroundColor: '#f3ede2',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -397,6 +938,11 @@ async function startServer() {
       return next;
     },
     onLog: log,
+    onConsole: (entry) => consoleStore?.add(entry),
+    onEffective: handleEffectiveGeneration,
+    syncGenerationSettings: syncGenerationSettingsToJanitor,
+    runHelper: runPageHelper,
+    getEffectiveSettings: () => ({ ...effectiveAccount }),
   });
   try {
     await new Promise((resolve, reject) => {
@@ -449,6 +995,18 @@ function sanitizeSettingsPatch(patch) {
 function registerIpc() {
   ipcMain.handle('app:get-state', () => stateSnapshot());
   ipcMain.handle('app:get-logs', () => logs);
+  ipcMain.handle('console:get', () => consoleStore?.list() ?? []);
+  ipcMain.handle('console:clear', () => {
+    consoleStore?.clear();
+    if (controlWindow && !controlWindow.isDestroyed()) {
+      controlWindow.webContents.send('console:clear');
+    }
+    return true;
+  });
+  ipcMain.handle('clipboard:write', (_event, text) => {
+    clipboard.writeText(String(text ?? ''));
+    return true;
+  });
   ipcMain.handle('app:open-janitor', () => {
     createJanitorWindow();
     return true;
@@ -460,6 +1018,7 @@ function registerIpc() {
     target = null;
     pendingChatLookup = null;
     lastBrowserSession = null;
+    resetGenerationState();
     try {
       await janitorSession.clearStorageData();
     } catch (err) {
@@ -488,6 +1047,14 @@ app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
   settingsStore = new SettingsStore(path.join(app.getPath('userData'), 'settings.json'));
   janitorSession = session.fromPartition(PARTITION);
+  consoleStore = createConsoleStore({
+    limit: 80,
+    onEntry: (entry) => {
+      if (controlWindow && !controlWindow.isDestroyed()) {
+        controlWindow.webContents.send('console:entry', entry);
+      }
+    },
+  });
   app.on('web-contents-created', (_event, contents) => trackJanitorContents(contents));
   client = new JanitorClient({
     fetch: (url, init) => janitorSession.fetch(url, init),
@@ -506,7 +1073,10 @@ app.whenReady().then(async () => {
   createJanitorWindow();
   await startServer();
   statusTimer = setInterval(() => {
-    if (liveJanitorContents().length > 0) refreshAccount();
+    if (liveJanitorContents().length > 0) {
+      refreshAccount();
+      if (auth?.accessToken) refreshEffectiveAccountSettings();
+    }
   }, 3000);
 
   app.on('activate', () => {

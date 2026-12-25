@@ -103,6 +103,7 @@ test('JanitorClient uses hampter REST paths with auth headers and surfaces error
   assert.equal((await client.createChat('char-7')).id, 'chat-9');
   assert.equal((await client.getChat('chat-9')).chat.id, 'chat-9');
   assert.equal(await client.saveMessage('chat-9', { message: 'hi' }), undefined);
+  assert.equal(await client.updateApiSettings({ generation_settings: { temperature: 0.5 } }), undefined);
 
   const byPath = Object.fromEntries(calls.map((c) => [new URL(c.url).pathname, c]));
   assert.equal(new URL(calls[0].url).origin, 'https://janitorai.com');
@@ -111,6 +112,11 @@ test('JanitorClient uses hampter REST paths with auth headers and surfaces error
   assert.equal(byPath['/hampter/chats'].init.method, 'POST');
   assert.equal(byPath['/hampter/chats'].init.body, JSON.stringify({ character_id: 'char-7' }));
   assert.equal(byPath['/hampter/chats/chat-9/messages'].init.body, JSON.stringify({ message: 'hi' }));
+  assert.equal(byPath['/hampter/api-settings'].init.method, 'PATCH');
+  assert.equal(
+    byPath['/hampter/api-settings'].init.body,
+    JSON.stringify({ generation_settings: { temperature: 0.5 } }),
+  );
 
   await assert.rejects(client.saveMessage('bad', {}), (err) => err instanceof JanitorError && err.status === 400 && err.message === 'Message blocked');
 
@@ -333,9 +339,149 @@ test('Bridge keeps the reply even when saving it to the chat fails, and applies 
   const body = calls.find((c) => c.name === 'streamGenerate').body;
   assert.equal(body.userConfig.generation_settings.temperature, 0.3);
   assert.equal(body.userConfig.generation_settings.max_new_token, 256);
+  assert.equal(result.generation.temperature, 0.3);
+  assert.equal(result.generation.maxNewTokens, 256);
+  assert.equal(result.generation.sources.temperature, 'sillytavern-request');
+  assert.deepEqual(result.generation.profile, { temperature: 1, maxNewTokens: 0, contextLength: 50000 });
   assert.deepEqual(body.personas, undefined);
   assert.ok(logs.some((l) => l.level === 'warn' && /Could not save the bot reply/.test(l.message)));
   assert.equal(saves, 2);
+});
+
+test('Bridge uses the live JanitorAI profile generation settings when SillyTavern sync is off', async () => {
+  const { client, calls } = fakeClient({
+    async getProfile() {
+      return {
+        id: 'user-1',
+        name: 'Sam',
+        user_name: 'sam',
+        entitlements: ['premium_chat'],
+        config: {
+          api: 'janitor',
+          llm_prompt: 'Live JanitorAI prompt',
+          bad_words: ['badword'],
+          reverseProxyKey: 'test-proxy-key',
+          generation_settings: {
+            temperature: 0.55,
+            max_new_token: 777,
+            context_length: 128000,
+            top_p: 0.9,
+            top_k: 42,
+            frequency_penalty: 1.2,
+          },
+        },
+      };
+    },
+  });
+  const bridge = new Bridge({
+    client,
+    getTarget: () => ({ chatId: 'old', characterId: 'char-1', personaId: 'persona-1' }),
+    getConfig: () => ({
+      syncGenerationSettings: false,
+      janitorConfig: {
+        api: 'janitor',
+        llm_prompt: 'Local prompt',
+        generation_settings: { temperature: 1, max_new_token: 0, top_p: 0.1 },
+      },
+    }),
+  });
+
+  const result = await bridge.generate({ prompt: 'hi' });
+  const body = calls.find((c) => c.name === 'streamGenerate').body;
+  assert.equal(body.userConfig.generation_settings.temperature, 0.55);
+  assert.equal(body.userConfig.generation_settings.max_new_token, 777);
+  assert.equal(body.userConfig.generation_settings.context_length, 128000);
+  assert.equal(body.userConfig.generation_settings.top_p, 0.9);
+  assert.equal(body.userConfig.generation_settings.top_k, 42);
+  assert.equal(body.userConfig.generation_settings.frequency_penalty, 1.2);
+  assert.equal(body.userConfig.llm_prompt, 'Live JanitorAI prompt');
+  assert.deepEqual(body.userConfig.bad_words, ['badword']);
+  assert.deepEqual(result.generation, {
+    temperature: 0.55,
+    maxNewTokens: 777,
+    contextLength: 128000,
+    profile: { temperature: 0.55, maxNewTokens: 777, contextLength: 128000 },
+    sources: {
+      temperature: 'janitorai-profile',
+      maxNewTokens: 'janitorai-profile',
+      contextLength: 'janitorai-profile',
+    },
+    requestOverrides: { temperature: null, maxNewTokens: null },
+    liveProfileConfig: true,
+  });
+});
+
+test('Bridge layers synced SillyTavern values and request overrides over the live profile', async () => {
+  const { client, calls } = fakeClient({
+    async getProfile() {
+      return {
+        id: 'user-1',
+        name: 'Sam',
+        user_name: 'sam',
+        config: {
+          api: 'janitor',
+          generation_settings: {
+            temperature: 0.55,
+            max_new_token: 777,
+            context_length: 128000,
+            top_k: 42,
+          },
+        },
+      };
+    },
+  });
+  const bridge = new Bridge({
+    client,
+    getTarget: () => ({ chatId: 'old', characterId: 'char-1', personaId: 'persona-1' }),
+    getConfig: () => ({
+      syncGenerationSettings: true,
+      janitorConfig: {
+        generation_settings: { temperature: 0.2, max_new_token: 350, top_k: 5 },
+      },
+    }),
+  });
+
+  const synced = await bridge.generate({ prompt: 'first' });
+  const firstBody = calls.filter((c) => c.name === 'streamGenerate')[0].body;
+  assert.equal(firstBody.userConfig.generation_settings.temperature, 0.2);
+  assert.equal(firstBody.userConfig.generation_settings.max_new_token, 350);
+  assert.equal(firstBody.userConfig.generation_settings.top_k, 42);
+  assert.equal(firstBody.userConfig.generation_settings.context_length, 128000);
+  assert.deepEqual(synced.generation, {
+    temperature: 0.2,
+    maxNewTokens: 350,
+    contextLength: 128000,
+    profile: { temperature: 0.55, maxNewTokens: 777, contextLength: 128000 },
+    sources: {
+      temperature: 'sillytavern-sync',
+      maxNewTokens: 'sillytavern-sync',
+      contextLength: 'janitorai-profile',
+    },
+    requestOverrides: { temperature: null, maxNewTokens: null },
+    liveProfileConfig: true,
+  });
+
+  const overridden = await bridge.generate({
+    prompt: 'second',
+    overrides: { temperature: 0.3, maxNewTokens: 120 },
+  });
+  const secondBody = calls.filter((c) => c.name === 'streamGenerate')[1].body;
+  assert.equal(secondBody.userConfig.generation_settings.temperature, 0.3);
+  assert.equal(secondBody.userConfig.generation_settings.max_new_token, 120);
+  assert.equal(secondBody.userConfig.generation_settings.top_k, 42);
+  assert.deepEqual(overridden.generation, {
+    temperature: 0.3,
+    maxNewTokens: 120,
+    contextLength: 128000,
+    profile: { temperature: 0.55, maxNewTokens: 777, contextLength: 128000 },
+    sources: {
+      temperature: 'sillytavern-request',
+      maxNewTokens: 'sillytavern-request',
+      contextLength: 'janitorai-profile',
+    },
+    requestOverrides: { temperature: 0.3, maxNewTokens: 120 },
+    liveProfileConfig: true,
+  });
 });
 
 test('Bridge surfaces upstream failures from the stream', async () => {

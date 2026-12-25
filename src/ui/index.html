@@ -43,6 +43,34 @@
         </div>
       </section>
 
+      <section class="block" aria-labelledby="generation-heading">
+        <h2 id="generation-heading">Generation</h2>
+
+        <div class="row">
+          <span class="marker" id="account-generation-marker" aria-hidden="true"></span>
+          <div class="row-text">
+            <p class="row-title" id="account-generation-title">JanitorAI account settings</p>
+            <p class="row-detail" id="account-generation-detail">Waiting for JanitorAI sign-in.</p>
+          </div>
+        </div>
+
+        <div class="row">
+          <span class="marker" id="local-generation-marker" aria-hidden="true"></span>
+          <div class="row-text">
+            <p class="row-title" id="local-generation-title">SillyTavern sync</p>
+            <p class="row-detail" id="local-generation-detail">Temperature and max token overrides are off.</p>
+          </div>
+        </div>
+
+        <div class="row">
+          <span class="marker" id="last-generation-marker" aria-hidden="true"></span>
+          <div class="row-text">
+            <p class="row-title" id="last-generation-title">Last generation</p>
+            <p class="row-detail" id="last-generation-detail">Nothing has been generated yet.</p>
+          </div>
+        </div>
+      </section>
+
       <section class="block" aria-labelledby="endpoint-heading">
         <h2 id="endpoint-heading">Endpoint</h2>
 
@@ -93,6 +121,19 @@
             <span class="saved-note" id="saved-note" role="status" aria-live="polite"></span>
           </div>
         </form>
+      </section>
+
+      <section class="block" aria-labelledby="console-heading">
+        <div class="block-head">
+          <h2 id="console-heading">Console</h2>
+          <div class="console-actions">
+            <button type="button" class="quiet small" id="copy-console">Copy all</button>
+            <button type="button" class="quiet small" id="clear-console">Clear</button>
+          </div>
+        </div>
+        <p class="console-status" id="console-status" role="status" aria-live="polite"></p>
+        <ol class="console-list" id="console-list"></ol>
+        <p class="empty-log" id="empty-console">No prompts, replies, helper results, or settings changes yet. They appear here as they happen.</p>
       </section>
 
       <section class="block" aria-labelledby="activity-heading">

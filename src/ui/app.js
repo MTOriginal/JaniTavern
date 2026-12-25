@@ -9,6 +9,15 @@ const els = {
   targetDetail: document.getElementById('target-detail'),
   openJanitor: document.getElementById('open-janitor'),
   clearSession: document.getElementById('clear-session'),
+  accountGenerationMarker: document.getElementById('account-generation-marker'),
+  accountGenerationTitle: document.getElementById('account-generation-title'),
+  accountGenerationDetail: document.getElementById('account-generation-detail'),
+  localGenerationMarker: document.getElementById('local-generation-marker'),
+  localGenerationTitle: document.getElementById('local-generation-title'),
+  localGenerationDetail: document.getElementById('local-generation-detail'),
+  lastGenerationMarker: document.getElementById('last-generation-marker'),
+  lastGenerationTitle: document.getElementById('last-generation-title'),
+  lastGenerationDetail: document.getElementById('last-generation-detail'),
   endpointUrl: document.getElementById('endpoint-url'),
   lanField: document.getElementById('lan-field'),
   lanUrls: document.getElementById('lan-urls'),
@@ -23,6 +32,11 @@ const els = {
   saveSettings: document.getElementById('save-settings'),
   settingsError: document.getElementById('settings-error'),
   savedNote: document.getElementById('saved-note'),
+  consoleList: document.getElementById('console-list'),
+  emptyConsole: document.getElementById('empty-console'),
+  consoleStatus: document.getElementById('console-status'),
+  copyConsole: document.getElementById('copy-console'),
+  clearConsole: document.getElementById('clear-console'),
   log: document.getElementById('log'),
   emptyLog: document.getElementById('empty-log'),
 };
@@ -31,8 +45,37 @@ let formLoaded = false;
 let formDirty = false;
 let saving = false;
 let savedNoteTimer = null;
+let consoleStatusTimer = null;
 let clearArmed = false;
 let clearTimer = null;
+
+const consoleEntries = [];
+
+const KIND_LABELS = {
+  prompt: 'Prompt',
+  reply: 'Reply',
+  'helper-prompt': 'Helper prompt',
+  'helper-result': 'Helper result',
+  settings: 'Settings',
+  error: 'Error',
+  notice: 'Notice',
+};
+
+const SOURCE_LABELS = {
+  'janitorai-profile': 'JanitorAI profile',
+  'janitorai-page': 'open JanitorAI page',
+  'sillytavern-sync': 'SillyTavern sync',
+  'sillytavern-request': 'SillyTavern request',
+  defaults: 'JaniTavern default',
+};
+
+function sourceLabel(source) {
+  return SOURCE_LABELS[source] ?? 'unknown';
+}
+
+function formatNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : 'not set';
+}
 
 function setMarker(el, tone) {
   if (tone) el.dataset.tone = tone;
@@ -77,6 +120,57 @@ function renderTarget(state) {
   const bot = target.characterName || 'JanitorAI character';
   els.targetStatus.textContent = `Active bot: ${bot}`;
   els.targetDetail.textContent = `Each SillyTavern prompt starts a new chat with ${bot}.`;
+}
+
+function renderGeneration(state) {
+  const generation = state.generation ?? {};
+  const account = generation.account ?? {};
+  const local = generation.local ?? {};
+
+  if (!state.account.signedIn) {
+    setMarker(els.accountGenerationMarker, null);
+    els.accountGenerationTitle.textContent = 'JanitorAI account settings';
+    els.accountGenerationDetail.textContent = 'Sign in to JanitorAI to read its effective temperature and max tokens.';
+  } else if (account.temperature == null && account.maxNewTokens == null) {
+    setMarker(els.accountGenerationMarker, account.error ? 'warn' : null);
+    els.accountGenerationTitle.textContent = 'Checking JanitorAI account settings';
+    els.accountGenerationDetail.textContent = account.error
+      ? `Could not read JanitorAI settings: ${account.error}`
+      : 'Reading temperature and max tokens from your JanitorAI profile.';
+  } else {
+    setMarker(els.accountGenerationMarker, account.error ? 'warn' : 'ok');
+    els.accountGenerationTitle.textContent = `JanitorAI account: temperature ${formatNumber(account.temperature)}, max tokens ${formatNumber(account.maxNewTokens)}`;
+    const readAt = account.checkedAt ? ` at ${formatTime(account.checkedAt)}` : '';
+    const tail = account.error ? ` Last refresh failed: ${account.error}` : '';
+    els.accountGenerationDetail.textContent = `Context length ${formatNumber(account.contextLength)}. Read from your JanitorAI profile${readAt}.${tail}`;
+  }
+
+  if (generation.syncEnabled) {
+    setMarker(els.localGenerationMarker, 'ok');
+    els.localGenerationTitle.textContent = `SillyTavern sync: temperature ${formatNumber(local.temperature)}, max tokens ${formatNumber(local.maxNewTokens)}`;
+    els.localGenerationDetail.textContent = 'The extension writes these values to JanitorAI, and each SillyTavern request can override them with its own temperature and max_tokens.';
+  } else {
+    setMarker(els.localGenerationMarker, null);
+    els.localGenerationTitle.textContent = 'SillyTavern sync: off';
+    els.localGenerationDetail.textContent = 'Temperature and max token overrides from SillyTavern requests are off. Change values in Extensions -> JaniTavern Extra to turn sync on.';
+  }
+
+  const lastUsed = generation.lastUsed;
+  if (!lastUsed) {
+    setMarker(els.lastGenerationMarker, null);
+    els.lastGenerationTitle.textContent = 'Last generation';
+    els.lastGenerationDetail.textContent = 'Nothing has been generated yet.';
+    return;
+  }
+  setMarker(els.lastGenerationMarker, 'ok');
+  els.lastGenerationTitle.textContent = `Last generation: temperature ${formatNumber(lastUsed.temperature)}, max tokens ${formatNumber(lastUsed.maxNewTokens)}`;
+  const channel = lastUsed.channel === 'helper' ? 'JanitorAI page helper' : 'SillyTavern chat';
+  const sources = lastUsed.sources ?? {};
+  els.lastGenerationDetail.textContent = [
+    `${channel} at ${formatTime(lastUsed.at)}.`,
+    `Temperature came from ${sourceLabel(sources.temperature)}; max tokens came from ${sourceLabel(sources.maxNewTokens)}.`,
+    typeof lastUsed.contextLength === 'number' ? `Context length ${lastUsed.contextLength}.` : '',
+  ].filter(Boolean).join(' ');
 }
 
 function renderLanUrls(server) {
@@ -138,6 +232,7 @@ function renderSettings(state) {
 function render(state) {
   renderAccount(state);
   renderTarget(state);
+  renderGeneration(state);
   renderServer(state);
   renderSettings(state);
 }
@@ -165,6 +260,121 @@ function appendLog(line) {
   if (wasNearBottom || els.log.children.length === 1) {
     els.log.scrollTop = els.log.scrollHeight;
   }
+}
+
+function createTextBlock(className, label, text) {
+  const block = document.createElement('div');
+  block.className = 'console-field';
+  const heading = document.createElement('p');
+  heading.className = 'console-label';
+  heading.textContent = label;
+  const pre = document.createElement('pre');
+  pre.className = className;
+  pre.textContent = text;
+  block.append(heading, pre);
+  return block;
+}
+
+function createConsoleEntry(entry) {
+  const item = document.createElement('li');
+  item.className = 'console-entry';
+  item.dataset.kind = entry.kind || 'notice';
+  if (entry.tone === 'ok' || entry.tone === 'warn') item.dataset.tone = entry.tone;
+
+  const head = document.createElement('div');
+  head.className = 'console-entry-head';
+  const time = document.createElement('time');
+  time.dateTime = new Date(entry.at).toISOString();
+  time.textContent = formatTime(entry.at);
+  const tag = document.createElement('span');
+  tag.className = 'console-tag';
+  tag.textContent = KIND_LABELS[entry.kind] ?? 'Event';
+  const title = document.createElement('span');
+  title.className = 'console-title';
+  title.textContent = entry.title || KIND_LABELS[entry.kind] || 'Event';
+  head.append(time, tag, title);
+  item.append(head);
+
+  if (Array.isArray(entry.details) && entry.details.length > 0) {
+    const list = document.createElement('dl');
+    list.className = 'console-details';
+    for (const detail of entry.details) {
+      const dt = document.createElement('dt');
+      dt.textContent = detail.label;
+      const dd = document.createElement('dd');
+      dd.textContent = detail.value;
+      list.append(dt, dd);
+    }
+    item.append(list);
+  }
+
+  if (entry.prompt) item.append(createTextBlock('console-text', 'Prompt', entry.prompt));
+  if (entry.reply) item.append(createTextBlock('console-text', 'Reply', entry.reply));
+  if (entry.thinking) {
+    const details = document.createElement('details');
+    details.className = 'console-thinking';
+    const summary = document.createElement('summary');
+    summary.textContent = 'Reasoning';
+    const pre = document.createElement('pre');
+    pre.className = 'console-text';
+    pre.textContent = entry.thinking;
+    details.append(summary, pre);
+    item.append(details);
+  }
+  if (entry.error) item.append(createTextBlock('console-error', 'Error', entry.error));
+  return item;
+}
+
+function syncConsoleEmpty() {
+  els.emptyConsole.hidden = consoleEntries.length > 0;
+}
+
+function appendConsoleEntry(entry) {
+  const wasNearBottom = els.consoleList.scrollHeight - els.consoleList.scrollTop - els.consoleList.clientHeight < 40;
+  consoleEntries.push(entry);
+  els.consoleList.append(createConsoleEntry(entry));
+  while (consoleEntries.length > 80) {
+    consoleEntries.shift();
+    els.consoleList.firstElementChild?.remove();
+  }
+  syncConsoleEmpty();
+  if (wasNearBottom || els.consoleList.children.length === 1) {
+    els.consoleList.scrollTop = els.consoleList.scrollHeight;
+  }
+}
+
+function renderConsoleList(entries) {
+  consoleEntries.length = 0;
+  els.consoleList.replaceChildren();
+  for (const entry of entries ?? []) {
+    consoleEntries.push(entry);
+    els.consoleList.append(createConsoleEntry(entry));
+  }
+  syncConsoleEmpty();
+  els.consoleList.scrollTop = els.consoleList.scrollHeight;
+}
+
+function consoleTranscript() {
+  return consoleEntries.map((entry) => {
+    const lines = [`[${formatTime(entry.at)}] ${entry.title || KIND_LABELS[entry.kind] || 'Event'}`];
+    for (const detail of entry.details ?? []) {
+      lines.push(`${detail.label}: ${detail.value}`);
+    }
+    if (entry.prompt) lines.push('', 'Prompt:', entry.prompt);
+    if (entry.reply) lines.push('', 'Reply:', entry.reply);
+    if (entry.thinking) lines.push('', 'Reasoning:', entry.thinking);
+    if (entry.error) lines.push('', 'Error:', entry.error);
+    return lines.join('\n');
+  }).join('\n\n---\n\n');
+}
+
+function setConsoleStatus(message) {
+  els.consoleStatus.textContent = message;
+  if (consoleStatusTimer) clearTimeout(consoleStatusTimer);
+  consoleStatusTimer = setTimeout(() => {
+    els.consoleStatus.textContent = '';
+    consoleStatusTimer = null;
+  }, 3500);
 }
 
 function showSettingsError(message) {
@@ -284,16 +494,43 @@ els.clearSession.addEventListener('click', async () => {
   }
 });
 
+els.copyConsole.addEventListener('click', async () => {
+  const transcript = consoleTranscript();
+  if (!transcript) {
+    setConsoleStatus('Nothing to copy yet.');
+    return;
+  }
+  try {
+    await api.copyText(transcript);
+    setConsoleStatus(`Copied ${consoleEntries.length} ${consoleEntries.length === 1 ? 'entry' : 'entries'}.`);
+  } catch (err) {
+    setConsoleStatus(`Could not copy: ${err?.message || 'clipboard failed'}`);
+  }
+});
+
+els.clearConsole.addEventListener('click', async () => {
+  try {
+    await api.clearConsole();
+    renderConsoleList([]);
+    setConsoleStatus('Console cleared.');
+  } catch (err) {
+    setConsoleStatus(`Could not clear: ${err?.message || 'unknown error'}`);
+  }
+});
+
 els.endpointUrl.addEventListener('focus', () => els.endpointUrl.select());
 
 api.onState(render);
 api.onLog(appendLog);
+api.onConsoleEntry(appendConsoleEntry);
+api.onConsoleClear(() => renderConsoleList([]));
 
 (async function init() {
   try {
-    const [state, logs] = await Promise.all([api.getState(), api.getLogs()]);
+    const [state, logs, entries] = await Promise.all([api.getState(), api.getLogs(), api.getConsole()]);
     render(state);
     for (const line of logs ?? []) appendLog(line);
+    renderConsoleList(entries ?? []);
   } catch (err) {
     els.accountStatus.textContent = 'Could not load JaniTavern state';
     els.accountDetail.textContent = err?.message || 'The control window could not reach the app.';

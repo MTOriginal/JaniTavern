@@ -1,5 +1,6 @@
 import { buildGenerateBody } from './janitor/payload.js';
 import { JanitorError } from './janitor/client.js';
+import { DEFAULT_GENERATION_SETTINGS } from './janitor/constants.js';
 
 export class BridgeError extends Error {
   constructor(message, { code, status } = {}) {
@@ -49,15 +50,46 @@ export class Bridge {
     }
 
     const settings = this.getConfig();
-    const userConfig = { ...settings.janitorConfig };
+    const profile = normalizeProfile(await this.client.getProfile());
+    const liveConfig = profile.config && typeof profile.config === 'object' ? profile.config : {};
+    const liveGeneration =
+      liveConfig.generation_settings && typeof liveConfig.generation_settings === 'object'
+        ? liveConfig.generation_settings
+        : null;
+    const baseGeneration = { ...DEFAULT_GENERATION_SETTINGS, ...(liveGeneration ?? {}) };
+    const generation = { ...baseGeneration };
+    const sources = {
+      temperature: numberOrNull(liveGeneration?.temperature) != null ? 'janitorai-profile' : 'defaults',
+      maxNewTokens: numberOrNull(liveGeneration?.max_new_token) != null ? 'janitorai-profile' : 'defaults',
+      contextLength: numberOrNull(liveGeneration?.context_length) != null ? 'janitorai-profile' : 'defaults',
+    };
+
+    const localGeneration = settings.janitorConfig?.generation_settings ?? {};
+    if (settings.syncGenerationSettings) {
+      if (typeof localGeneration.temperature === 'number') {
+        generation.temperature = localGeneration.temperature;
+        sources.temperature = 'sillytavern-sync';
+      }
+      if (typeof localGeneration.max_new_token === 'number' && localGeneration.max_new_token > 0) {
+        generation.max_new_token = localGeneration.max_new_token;
+        sources.maxNewTokens = 'sillytavern-sync';
+      }
+    }
     if (overrides?.temperature != null) {
-      userConfig.generation_settings = { ...userConfig.generation_settings, temperature: overrides.temperature };
+      generation.temperature = overrides.temperature;
+      sources.temperature = 'sillytavern-request';
     }
     if (overrides?.maxNewTokens != null) {
-      userConfig.generation_settings = { ...userConfig.generation_settings, max_new_token: overrides.maxNewTokens };
+      generation.max_new_token = overrides.maxNewTokens;
+      sources.maxNewTokens = 'sillytavern-request';
     }
 
-    const profile = normalizeProfile(await this.client.getProfile());
+    const userConfig = {
+      ...settings.janitorConfig,
+      ...liveConfig,
+      generation_settings: generation,
+    };
+
     const personas = await this.client.getPersonas();
     // The persona picker only changes local page state, so read it from the open chat page.
     const livePersona = await this.resolvePersona?.(target);
@@ -122,7 +154,12 @@ export class Bridge {
       snapshotPersonas,
       characterName,
     });
-    this.onLog('debug', `generateAlpha body: ${body.chatMessages.length} message(s), persona=${activePersona?.name ?? 'profile'}`);
+    const personaName = activePersona?.name ?? (chat.persona_id ? null : profile.user_name || profile.name || null);
+    this.onLog('debug', `generateAlpha body: ${body.chatMessages.length} message(s), persona=${personaName ?? 'profile'}`);
+    this.onLog(
+      'info',
+      `JanitorAI generation settings: temperature=${formatSetting(generation.temperature)} (${sources.temperature}), max_tokens=${formatSetting(generation.max_new_token)} (${sources.maxNewTokens})`,
+    );
 
     let content = '';
     let thinking = '';
@@ -167,8 +204,35 @@ export class Bridge {
       finishReason: normalizeFinishReason(finishReason),
       chatId: chat.id,
       characterName,
+      personaName,
+      generationRequestId,
+      modelVersion,
+      generation: {
+        temperature: numberOrNull(generation.temperature),
+        maxNewTokens: numberOrNull(generation.max_new_token),
+        contextLength: numberOrNull(generation.context_length),
+        profile: {
+          temperature: numberOrNull(baseGeneration.temperature),
+          maxNewTokens: numberOrNull(baseGeneration.max_new_token),
+          contextLength: numberOrNull(baseGeneration.context_length),
+        },
+        sources,
+        requestOverrides: {
+          temperature: overrides?.temperature ?? null,
+          maxNewTokens: overrides?.maxNewTokens ?? null,
+        },
+        liveProfileConfig: Boolean(liveGeneration),
+      },
     };
   }
+}
+
+function numberOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function formatSetting(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : 'unset';
 }
 
 const MODEL_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;

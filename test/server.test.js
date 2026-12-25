@@ -4,10 +4,10 @@ import { createOpenAiServer } from '../src/server/openai.js';
 import { BridgeError } from '../src/bridge.js';
 import { JanitorError } from '../src/janitor/client.js';
 
-async function withServer(handler, opts = {}, run) {
-  const bridge = { generate: handler };
+async function withServer(handler, opts = {}, run, hooks = {}) {
+  const { bridge = { generate: handler }, ...serverHooks } = hooks;
   const settings = { apiKey: '', syncGenerationSettings: false, ...opts };
-  const server = createOpenAiServer({ bridge, getSettings: () => settings });
+  const server = createOpenAiServer({ bridge, getSettings: () => settings, ...serverHooks });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
@@ -323,7 +323,13 @@ test('updates generation settings from the local control endpoint and applies th
   const base = `http://127.0.0.1:${port}`;
   try {
     let res = await fetch(`${base}/jani/generation-settings`);
-    assert.deepEqual(await res.json(), { ok: true, syncGenerationSettings: false, temperature: 1, maxNewTokens: 0 });
+    assert.deepEqual(await res.json(), {
+      ok: true,
+      syncGenerationSettings: false,
+      temperature: 1,
+      maxNewTokens: 0,
+      effective: { temperature: 1, maxNewTokens: 0, contextLength: null, source: 'local' },
+    });
 
     res = await fetch(`${base}/jani/generation-settings`, {
       method: 'POST',
@@ -331,7 +337,13 @@ test('updates generation settings from the local control endpoint and applies th
       body: JSON.stringify({ temperature: 0.35, maxTokens: 512 }),
     });
     assert.equal(res.status, 200);
-    assert.deepEqual(await res.json(), { ok: true, syncGenerationSettings: true, temperature: 0.35, maxNewTokens: 512 });
+    assert.deepEqual(await res.json(), {
+      ok: true,
+      syncGenerationSettings: true,
+      temperature: 0.35,
+      maxNewTokens: 512,
+      effective: { temperature: 0.35, maxNewTokens: 512, contextLength: null, source: 'local' },
+    });
 
     await fetch(`${base}/v1/chat/completions`, {
       method: 'POST',
@@ -357,6 +369,376 @@ test('updates generation settings from the local control endpoint and applies th
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('syncs generation settings to JanitorAI and returns confirmed effective values', async () => {
+  let settings = {
+    apiKey: '',
+    syncGenerationSettings: false,
+    janitorConfig: { generation_settings: { temperature: 1, max_new_token: 0, context_length: 50000 } },
+  };
+  const calls = [];
+  const logs = [];
+  const consoleEntries = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'ok', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    updateSettings: (patch) => {
+      settings = {
+        ...settings,
+        ...patch,
+        janitorConfig: {
+          ...settings.janitorConfig,
+          generation_settings: {
+            ...settings.janitorConfig.generation_settings,
+            ...(patch.janitorConfig?.generation_settings ?? {}),
+          },
+        },
+      };
+      return settings;
+    },
+    syncGenerationSettings: async (args) => {
+      calls.push(args);
+      return {
+        effective: { temperature: 0.42, maxNewTokens: 321, contextLength: 128000 },
+        via: 'open-page',
+      };
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const res = await fetch(`${base}/jani/generation-settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ temperature: 0.42, maxTokens: 321 }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      ok: true,
+      syncGenerationSettings: true,
+      temperature: 0.42,
+      maxNewTokens: 321,
+      effective: { temperature: 0.42, maxNewTokens: 321, contextLength: 128000, source: 'janitorai' },
+    });
+    assert.deepEqual(calls, [{ temperature: 0.42, maxTokens: 321 }]);
+    assert.equal(settings.syncGenerationSettings, true);
+    assert.equal(settings.janitorConfig.generation_settings.temperature, 0.42);
+    assert.equal(settings.janitorConfig.generation_settings.max_new_token, 321);
+
+    const entry = consoleEntries.find((item) => item.kind === 'settings');
+    assert.equal(entry.tone, 'ok');
+    assert.equal(entry.title, 'Generation settings synced to JanitorAI');
+    assert.deepEqual(entry.details, [
+      { label: 'SillyTavern requested', value: 'temperature 0.42, max tokens 321' },
+      { label: 'JanitorAI effective', value: 'temperature 0.42, max tokens 321' },
+      { label: 'Applied via', value: 'open JanitorAI page' },
+    ]);
+    assert.ok(logs.some((line) => line.level === 'info' && /applied to JanitorAI open page/.test(line.message)));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('reports the current JanitorAI effective settings on GET', async () => {
+  await withServer(
+    async () => ({ content: 'ok', finishReason: 'stop' }),
+    { syncGenerationSettings: true, janitorConfig: { generation_settings: { temperature: 0.5, max_new_token: 200 } } },
+    async ({ base }) => {
+      const res = await fetch(`${base}/jani/generation-settings`);
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), {
+        ok: true,
+        syncGenerationSettings: true,
+        temperature: 0.5,
+        maxNewTokens: 200,
+        effective: { temperature: 0.7, maxNewTokens: 400, contextLength: 128000, source: 'janitorai' },
+      });
+    },
+    {
+      getEffectiveSettings: () => ({
+        temperature: 0.7,
+        maxNewTokens: 400,
+        contextLength: 128000,
+        source: 'janitorai',
+        checkedAt: Date.now(),
+        error: null,
+      }),
+    },
+  );
+});
+
+test('returns a clear 502 when JanitorAI settings sync fails while keeping local values', async () => {
+  let settings = {
+    apiKey: '',
+    syncGenerationSettings: false,
+    janitorConfig: { generation_settings: { temperature: 1, max_new_token: 0, context_length: 50000 } },
+  };
+  const consoleEntries = [];
+  const logs = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'ok', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    updateSettings: (patch) => {
+      settings = {
+        ...settings,
+        ...patch,
+        janitorConfig: {
+          ...settings.janitorConfig,
+          generation_settings: {
+            ...settings.janitorConfig.generation_settings,
+            ...(patch.janitorConfig?.generation_settings ?? {}),
+          },
+        },
+      };
+      return settings;
+    },
+    syncGenerationSettings: async () => {
+      throw new Error('Not signed in to JanitorAI.');
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const res = await fetch(`${base}/jani/generation-settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ temperature: 0.5, maxTokens: 256 }),
+    });
+    assert.equal(res.status, 502);
+    const body = await res.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.error.code, 'JANITOR_SYNC_FAILED');
+    assert.match(body.error.message, /saved your values for chat requests/);
+    assert.match(body.error.message, /Not signed in to JanitorAI/);
+    assert.deepEqual(body.effective, {
+      temperature: 0.5,
+      maxNewTokens: 256,
+      contextLength: 50000,
+      source: 'local',
+    });
+    assert.equal(settings.syncGenerationSettings, true);
+    assert.equal(settings.janitorConfig.generation_settings.temperature, 0.5);
+
+    const entry = consoleEntries.find((item) => item.kind === 'error');
+    assert.equal(entry.title, 'Generation settings sync failed');
+    assert.match(entry.error, /Not signed in to JanitorAI/);
+    assert.ok(entry.details.some((detail) => detail.label === 'Effect' && /page helpers keep the account values/.test(detail.value)));
+    assert.ok(logs.some((line) => line.level === 'error' && /Could not apply generation settings to JanitorAI/.test(line.message)));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('runs a prompt helper through JanitorAI and records the kept result and effective settings', async () => {
+  const helperCalls = [];
+  const consoleEntries = [];
+  const effective = [];
+  const logs = [];
+  await withServer(
+    null,
+    {},
+    async ({ base }) => {
+      const res = await fetch(`${base}/jani/helper`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'enhance', draft: '  draft text  ' }),
+      });
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), {
+        ok: true,
+        action: 'enhance',
+        text: 'Polished text.',
+        chatId: 'chat-123',
+        generation: { temperature: 0.6, maxNewTokens: 250, contextLength: 128000 },
+        durationMs: 2100,
+      });
+    },
+    {
+      runHelper: async (args) => {
+        helperCalls.push({ action: args.action, draft: args.draft, hasSignal: Boolean(args.signal) });
+        return {
+          text: ' Polished text. ',
+          chatId: 'chat-123',
+          personaName: 'Kit',
+          generation: { temperature: 0.6, maxNewTokens: 250, contextLength: 128000 },
+          durationMs: 2100,
+        };
+      },
+      onConsole: (entry) => consoleEntries.push(entry),
+      onEffective: (info) => effective.push(info),
+      onLog: (level, message) => logs.push({ level, message }),
+    },
+  );
+
+  assert.deepEqual(helperCalls, [{ action: 'enhance', draft: '  draft text  ', hasSignal: true }]);
+  assert.deepEqual(consoleEntries.map((entry) => entry.kind), ['helper-prompt', 'helper-result']);
+  assert.equal(consoleEntries[0].prompt, '  draft text  ');
+  assert.equal(consoleEntries[0].title, 'Helper request: Enhance my draft');
+  assert.equal(consoleEntries[1].reply, 'Polished text.');
+  assert.equal(consoleEntries[1].tone, 'ok');
+
+  const details = Object.fromEntries(consoleEntries[1].details.map((detail) => [detail.label, detail.value]));
+  assert.equal(details['Effective temperature'], '0.6');
+  assert.equal(details['Effective max tokens'], '250');
+  assert.equal(details['Context length'], '128000');
+  assert.equal(details.Persona, 'Kit');
+  assert.equal(details.Keep, 'Clicked; result read from the JanitorAI composer');
+  assert.deepEqual(effective, [
+    {
+      channel: 'helper',
+      temperature: 0.6,
+      maxNewTokens: 250,
+      contextLength: 128000,
+      profile: null,
+      sources: { temperature: 'janitorai-page', maxNewTokens: 'janitorai-page', contextLength: 'janitorai-page' },
+      requestOverrides: null,
+    },
+  ]);
+  assert.ok(logs.some((line) => /Helper "Enhance my draft" returned 14 chars/.test(line.message)));
+});
+
+test('validates helper requests, keeps helpers local-only, and maps helper failures', async () => {
+  const consoleEntries = [];
+  await withServer(
+    async () => ({ content: 'ok', finishReason: 'stop' }),
+    { apiKey: 'secret-token' },
+    async ({ base }) => {
+      const post = (body, headers = {}) => fetch(`${base}/jani/helper`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      });
+
+      let res = await post({ action: 'summarize', draft: 'hello' }, { authorization: 'Bearer secret-token' });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error.code, 'INVALID_HELPER_ACTION');
+
+      res = await post({ action: 'write', draft: '   ' }, { authorization: 'Bearer secret-token' });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error.code, 'EMPTY_DRAFT');
+
+      res = await fetch(`${base}/jani/helper`, { headers: { authorization: 'Bearer secret-token' } });
+      assert.equal(res.status, 405);
+
+      res = await post({ action: 'enhance', draft: 'hello' }, {
+        authorization: 'Bearer secret-token',
+        origin: 'https://example.com',
+      });
+      assert.equal(res.status, 403);
+      assert.equal((await res.json()).error.code, 'LOCAL_ONLY');
+    },
+    { runHelper: async () => ({ text: 'unused' }) },
+  );
+
+  await withServer(null, {}, async ({ base }) => {
+    const res = await fetch(`${base}/jani/helper`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'enhance', draft: 'hello' }),
+    });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'HELPER_UNAVAILABLE');
+  });
+
+  await withServer(
+    null,
+    {},
+    async ({ base }) => {
+      const res = await fetch(`${base}/jani/helper`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'write', draft: 'a note' }),
+      });
+      assert.equal(res.status, 409);
+      assert.equal((await res.json()).error.code, 'BUSY');
+    },
+    {
+      runHelper: async () => {
+        throw new BridgeError('JanitorAI is already generating in the open chat.', { code: 'BUSY', status: 409 });
+      },
+      onConsole: (entry) => consoleEntries.push(entry),
+    },
+  );
+  const failed = consoleEntries.find((entry) => entry.kind === 'error');
+  assert.equal(failed.title, 'Helper failed: Write something for me');
+  assert.match(failed.error, /already generating/);
+});
+
+test('records prompts, replies, and effective generation info in the console', async () => {
+  const entries = [];
+  const effective = [];
+  await withServer(
+    async () => ({
+      content: 'Hi there',
+      finishReason: 'stop',
+      chatId: 'chat-1',
+      characterName: 'Bob',
+      personaName: 'Kit',
+      generationRequestId: 'req_1',
+      modelVersion: 'v2',
+      generation: {
+        temperature: 0.4,
+        maxNewTokens: 128,
+        contextLength: 128000,
+        profile: { temperature: 0.7, maxNewTokens: 400 },
+        sources: {
+          temperature: 'sillytavern-request',
+          maxNewTokens: 'sillytavern-request',
+          contextLength: 'janitorai-profile',
+        },
+        requestOverrides: { temperature: 0.4, maxNewTokens: 128 },
+      },
+    }),
+    { syncGenerationSettings: true },
+    async ({ base }) => {
+      const res = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(userRequest({ temperature: 0.4, max_tokens: 128 })),
+      });
+      assert.equal(res.status, 200);
+    },
+    {
+      onConsole: (entry) => entries.push(entry),
+      onEffective: (info) => effective.push(info),
+    },
+  );
+
+  assert.deepEqual(entries.map((entry) => entry.kind), ['prompt', 'reply']);
+  assert.equal(entries[0].prompt, 'The newest prompt');
+  assert.ok(entries[0].details.some((detail) => detail.label === 'Requested settings' && detail.value === 'temperature 0.4, max tokens 128'));
+  assert.equal(entries[1].reply, 'Hi there');
+  const replyDetails = Object.fromEntries(entries[1].details.map((detail) => [detail.label, detail.value]));
+  assert.equal(replyDetails['Effective temperature'], '0.4 (SillyTavern request)');
+  assert.equal(replyDetails['Effective max tokens'], '128 (SillyTavern request)');
+  assert.equal(replyDetails['Context length'], '128000');
+  assert.equal(replyDetails['JanitorAI profile'], 'temperature 0.7, max tokens 400');
+  assert.equal(replyDetails['JanitorAI chat'], 'chat-1');
+  assert.equal(replyDetails.Persona, 'Kit');
+  assert.equal(replyDetails['Generation request'], 'req_1');
+  assert.equal(replyDetails['Model version'], 'v2');
+  assert.deepEqual(effective, [
+    {
+      channel: 'chat',
+      temperature: 0.4,
+      maxNewTokens: 128,
+      contextLength: 128000,
+      profile: { temperature: 0.7, maxNewTokens: 400 },
+      sources: {
+        temperature: 'sillytavern-request',
+        maxNewTokens: 'sillytavern-request',
+        contextLength: 'janitorai-profile',
+      },
+      requestOverrides: { temperature: 0.4, maxNewTokens: 128 },
+    },
+  ]);
 });
 
 test('serializes concurrent prompts', async () => {

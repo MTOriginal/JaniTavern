@@ -126,6 +126,10 @@ export class JanitorClient {
     return this.request('GET', '/api-settings');
   }
 
+  async updateApiSettings(patch) {
+    return this.request('PATCH', '/api-settings', { body: patch });
+  }
+
   async getChat(chatId) {
     return this.request('GET', `/chats/${encodeURIComponent(String(chatId))}`);
   }
