@@ -371,6 +371,103 @@ test('updates generation settings from the local control endpoint and applies th
   }
 });
 
+test('allows generation settings and helpers from another device when LAN access is on', async () => {
+  let settings = {
+    apiKey: '',
+    allowLan: true,
+    syncGenerationSettings: false,
+    janitorConfig: { generation_settings: { temperature: 1, max_new_token: 0 } },
+  };
+  const helperCalls = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'ok', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    updateSettings: (patch) => {
+      settings = {
+        ...settings,
+        ...patch,
+        janitorConfig: {
+          ...settings.janitorConfig,
+          generation_settings: {
+            ...settings.janitorConfig.generation_settings,
+            ...(patch.janitorConfig?.generation_settings ?? {}),
+          },
+        },
+      };
+      return settings;
+    },
+    runHelper: async ({ action, draft }) => {
+      helperCalls.push({ action, draft });
+      return { text: 'Lan result', chatId: 'chat-lan' };
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const lanOrigin = 'http://192.168.1.50:8000';
+  try {
+    let res = await fetch(`${base}/jani/generation-settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin },
+      body: JSON.stringify({ temperature: 0.4, maxTokens: 300 }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).effective.temperature, 0.4);
+
+    res = await fetch(`${base}/jani/helper`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin },
+      body: JSON.stringify({ action: 'enhance', draft: 'hello' }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).text, 'Lan result');
+    assert.deepEqual(helperCalls, [{ action: 'enhance', draft: 'hello' }]);
+
+    settings = { ...settings, apiKey: 'secret-token' };
+    res = await fetch(`${base}/jani/generation-settings`, {
+      headers: { origin: lanOrigin },
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'invalid_api_key');
+
+    res = await fetch(`${base}/jani/helper`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin },
+      body: JSON.stringify({ action: 'write', draft: 'hello' }),
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'invalid_api_key');
+
+    res = await fetch(`${base}/jani/generation-settings`, {
+      headers: { origin: lanOrigin, authorization: 'Bearer secret-token' },
+    });
+    assert.equal(res.status, 200);
+
+    res = await fetch(`${base}/jani/helper`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin, 'x-api-key': 'secret-token' },
+      body: JSON.stringify({ action: 'write', draft: 'hello' }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(helperCalls[1].action, 'write');
+
+    settings = { ...settings, allowLan: false };
+    res = await fetch(`${base}/jani/helper`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: lanOrigin,
+        authorization: 'Bearer secret-token',
+      },
+      body: JSON.stringify({ action: 'write', draft: 'hello' }),
+    });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error.code, 'LOCAL_ONLY');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('syncs generation settings to JanitorAI and returns confirmed effective values', async () => {
   let settings = {
     apiKey: '',
@@ -604,7 +701,7 @@ test('runs a prompt helper through JanitorAI and records the kept result and eff
   assert.ok(logs.some((line) => /Helper "Enhance my draft" returned 14 chars/.test(line.message)));
 });
 
-test('validates helper requests, keeps helpers local-only, and maps helper failures', async () => {
+test('validates helper requests, blocks remote helpers when LAN access is off, and maps helper failures', async () => {
   const consoleEntries = [];
   await withServer(
     async () => ({ content: 'ok', finishReason: 'stop' }),

@@ -130,6 +130,26 @@ function hasLocalOrigin(req) {
   }
 }
 
+function checkExtensionAccess(req, settings) {
+  if (isLoopbackRemote(req) && hasLocalOrigin(req)) return null;
+  if (!settings.allowLan) {
+    return {
+      status: 403,
+      code: 'LOCAL_ONLY',
+      message:
+        'Remote access is off. Turn on "Allow connections from other devices on my local network" in JaniTavern to use this from another device.',
+    };
+  }
+  if (settings.apiKey && !isAuthorized(req, settings.apiKey)) {
+    return {
+      status: 401,
+      code: 'invalid_api_key',
+      message: 'Invalid or missing API key. Enter the JaniTavern API key in JaniTavern Extra.',
+    };
+  }
+  return null;
+}
+
 function formatSetting(value) {
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : 'unset';
 }
@@ -285,9 +305,9 @@ export function createOpenAiServer({
 
       if (url.pathname === '/jani/generation-settings') {
         const current = getSettings();
-        const local = isLoopbackRemote(req) && hasLocalOrigin(req);
-        if (!local && !(current.apiKey && isAuthorized(req, current.apiKey))) {
-          sendApiError(res, 403, 'Generation settings can only be changed from SillyTavern on this computer.', { code: 'LOCAL_ONLY' });
+        const denied = checkExtensionAccess(req, current);
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
           return;
         }
         if (req.method === 'GET') {
@@ -403,9 +423,9 @@ export function createOpenAiServer({
       }
 
       if (url.pathname === '/jani/helper') {
-        const local = isLoopbackRemote(req) && hasLocalOrigin(req);
-        if (!local) {
-          sendApiError(res, 403, 'Prompt helpers can only be used from SillyTavern on this computer.', { code: 'LOCAL_ONLY' });
+        const denied = checkExtensionAccess(req, getSettings());
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
           return;
         }
         if (req.method !== 'POST') {
