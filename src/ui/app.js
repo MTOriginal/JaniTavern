@@ -1,6 +1,12 @@
 const api = window.janitavern;
 
 const els = {
+  purpose: document.getElementById('purpose'),
+  openSettings: document.getElementById('open-settings'),
+  settingsDialog: document.getElementById('settings-dialog'),
+  closeSettings: document.getElementById('close-settings'),
+  cancelSettings: document.getElementById('cancel-settings'),
+  settingsSummary: document.getElementById('settings-summary'),
   accountMarker: document.getElementById('account-marker'),
   accountStatus: document.getElementById('account-status'),
   accountDetail: document.getElementById('account-detail'),
@@ -22,6 +28,10 @@ const els = {
   serverMarker: document.getElementById('server-marker'),
   serverStatus: document.getElementById('server-status'),
   form: document.getElementById('settings-form'),
+  sendNewChat: document.getElementById('send-new-chat'),
+  redirectNewChat: document.getElementById('redirect-new-chat'),
+  redirectCheck: document.getElementById('redirect-check'),
+  redirectNewChatHint: document.getElementById('redirect-new-chat-hint'),
   port: document.getElementById('port'),
   apiKey: document.getElementById('api-key'),
   allowLan: document.getElementById('allow-lan'),
@@ -41,6 +51,7 @@ const els = {
 
 let formLoaded = false;
 let formDirty = false;
+let lastState = null;
 let saving = false;
 let savedNoteTimer = null;
 let consoleStatusTimer = null;
@@ -66,6 +77,12 @@ function formatNumber(value) {
 function setMarker(el, tone) {
   if (tone) el.dataset.tone = tone;
   else delete el.dataset.tone;
+}
+
+function renderPurpose(state) {
+  els.purpose.textContent = state.settings?.sendNewChat === false
+    ? 'Bridges SillyTavern to JanitorAI through the chat that is open.'
+    : 'Bridges SillyTavern to JanitorAI through a fresh chat for every prompt.';
 }
 
 function renderAccount(state) {
@@ -104,7 +121,13 @@ function renderTarget(state) {
   setMarker(els.targetMarker, 'ok');
   const bot = target.characterName || 'JanitorAI character';
   els.targetStatus.textContent = `Active bot: ${bot}`;
-  els.targetDetail.textContent = `Each SillyTavern prompt starts a new chat with ${bot}.`;
+  if (state.settings?.sendNewChat === false) {
+    els.targetDetail.textContent = `Each SillyTavern prompt is sent in the open JanitorAI chat with ${bot}.`;
+  } else if (state.settings?.redirectToNewChat === false) {
+    els.targetDetail.textContent = `Each SillyTavern prompt starts a new chat with ${bot}; the JanitorAI window stays on the open chat.`;
+  } else {
+    els.targetDetail.textContent = `Each SillyTavern prompt starts a new chat with ${bot}, then switches the JanitorAI window to it.`;
+  }
 }
 
 function renderGeneration(state) {
@@ -172,10 +195,23 @@ function renderLanUrls(server) {
     : 'Use this URL on your phone. If it cannot connect, allow JaniTavern through the computer\'s firewall for private networks.';
 }
 
+function renderSettingsSummary(state) {
+  const { server, settings } = state;
+  const key = settings.apiKey ? 'API key on' : 'no API key';
+  const lan = settings.allowLan ? 'LAN on' : 'LAN off';
+  const mode = settings.sendNewChat === false
+    ? 'Open JanitorAI chat'
+    : settings.redirectToNewChat === false
+      ? 'New chat, window stays'
+      : 'New chat, window switches';
+  els.settingsSummary.textContent = `Port ${settings.port ?? server.port} · ${key} · ${lan} · ${mode}`;
+}
+
 function renderServer(state) {
   const { server, settings } = state;
   els.endpointUrl.value = server.url;
   renderLanUrls(server);
+  renderSettingsSummary(state);
   if (server.running) {
     if (server.allowLan) {
       setMarker(els.serverMarker, settings.apiKey ? 'ok' : 'warn');
@@ -194,23 +230,35 @@ function renderServer(state) {
     : 'Server is not running. Save a different port to try again.';
 }
 
-function renderSettings(state) {
-  if (!formLoaded || !formDirty) {
-    els.port.value = String(state.settings.port);
-    els.apiKey.value = state.settings.apiKey;
-    els.allowLan.checked = Boolean(state.settings.allowLan);
-    els.syncSettings.checked = Boolean(state.settings.syncGenerationSettings);
-    formLoaded = true;
-    if (!formDirty) els.port.removeAttribute('aria-invalid');
-  }
+function updateRedirectAvailability() {
+  const enabled = els.sendNewChat.checked;
+  els.redirectNewChat.disabled = !enabled;
+  els.redirectCheck.classList.toggle('is-disabled', !enabled);
+  els.redirectNewChatHint.classList.toggle('is-disabled', !enabled);
+}
+
+function syncSettingsForm(state, force = false) {
+  if (!state) return;
+  if (!force && formLoaded && formDirty) return;
+  els.port.value = String(state.settings.port);
+  els.apiKey.value = state.settings.apiKey;
+  els.allowLan.checked = Boolean(state.settings.allowLan);
+  els.syncSettings.checked = Boolean(state.settings.syncGenerationSettings);
+  els.sendNewChat.checked = state.settings.sendNewChat !== false;
+  els.redirectNewChat.checked = state.settings.redirectToNewChat !== false;
+  formLoaded = true;
+  if (!formDirty) els.port.removeAttribute('aria-invalid');
+  updateRedirectAvailability();
 }
 
 function render(state) {
+  lastState = state;
+  renderPurpose(state);
   renderAccount(state);
   renderTarget(state);
   renderGeneration(state);
   renderServer(state);
-  renderSettings(state);
+  syncSettingsForm(state);
 }
 
 function formatTime(at) {
@@ -380,6 +428,38 @@ function readPort() {
   return Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : null;
 }
 
+function openSettingsDialog() {
+  if (!lastState) return;
+  formDirty = false;
+  clearSettingsError();
+  els.savedNote.textContent = '';
+  syncSettingsForm(lastState, true);
+  if (!els.settingsDialog.open) els.settingsDialog.showModal();
+  els.sendNewChat.focus();
+}
+
+function closeSettingsDialog() {
+  if (els.settingsDialog.open) els.settingsDialog.close();
+}
+
+els.openSettings.addEventListener('click', openSettingsDialog);
+els.closeSettings.addEventListener('click', closeSettingsDialog);
+els.cancelSettings.addEventListener('click', closeSettingsDialog);
+els.settingsDialog.addEventListener('cancel', (event) => {
+  if (saving) {
+    event.preventDefault();
+    return;
+  }
+  formDirty = false;
+});
+els.settingsDialog.addEventListener('close', () => {
+  formDirty = false;
+  clearSettingsError();
+  els.savedNote.textContent = '';
+  els.openSettings.focus();
+});
+els.sendNewChat.addEventListener('change', updateRedirectAvailability);
+
 formLoaded = false;
 els.form.addEventListener('input', () => {
   formDirty = true;
@@ -410,9 +490,13 @@ els.form.addEventListener('submit', async (event) => {
     apiKey: els.apiKey.value.trim(),
     allowLan: els.allowLan.checked,
     syncGenerationSettings: els.syncSettings.checked,
+    sendNewChat: els.sendNewChat.checked,
+    redirectToNewChat: els.redirectNewChat.checked,
   };
   saving = true;
   els.saveSettings.disabled = true;
+  els.cancelSettings.disabled = true;
+  els.closeSettings.disabled = true;
   try {
     const state = await api.updateSettings(patch);
     formDirty = false;
@@ -427,6 +511,8 @@ els.form.addEventListener('submit', async (event) => {
   } finally {
     saving = false;
     els.saveSettings.disabled = false;
+    els.cancelSettings.disabled = false;
+    els.closeSettings.disabled = false;
   }
 });
 

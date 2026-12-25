@@ -4,11 +4,23 @@ import { createOpenAiServer } from '../src/server/openai.js';
 import { BridgeError } from '../src/bridge.js';
 import { JanitorError } from '../src/janitor/client.js';
 
+// fetch() refuses a few ports that Windows can hand out as ephemeral test ports.
+const UNSAFE_FETCH_PORTS = new Set([6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080]);
+
+async function listenForTest(server) {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    if (!UNSAFE_FETCH_PORTS.has(server.address().port)) return;
+    await new Promise((resolve) => server.close(resolve));
+  }
+  throw new Error('Could not find a port usable by fetch().');
+}
+
 async function withServer(handler, opts = {}, run, hooks = {}) {
   const { bridge = { generate: handler }, ...serverHooks } = hooks;
   const settings = { apiKey: '', syncGenerationSettings: false, ...opts };
   const server = createOpenAiServer({ bridge, getSettings: () => settings, ...serverHooks });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await listenForTest(server);
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
   try {
@@ -318,7 +330,7 @@ test('updates generation settings from the local control endpoint and applies th
       return settings;
     },
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await listenForTest(server);
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
   try {
@@ -401,7 +413,7 @@ test('allows generation settings and helpers from another device when LAN access
       return { text: 'Lan result', chatId: 'chat-lan' };
     },
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await listenForTest(server);
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
   const lanOrigin = 'http://192.168.1.50:8000';
@@ -504,7 +516,7 @@ test('syncs generation settings to JanitorAI and returns confirmed effective val
     onLog: (level, message) => logs.push({ level, message }),
     onConsole: (entry) => consoleEntries.push(entry),
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await listenForTest(server);
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
   try {
@@ -599,7 +611,7 @@ test('returns a clear 502 when JanitorAI settings sync fails while keeping local
     onLog: (level, message) => logs.push({ level, message }),
     onConsole: (entry) => consoleEntries.push(entry),
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await listenForTest(server);
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
   try {
@@ -768,6 +780,159 @@ test('validates helper requests, blocks remote helpers when LAN access is off, a
   assert.match(failed.error, /already generating/);
 });
 
+test('routes chat completions through the open JanitorAI chat when new chat per prompt is off', async () => {
+  const bridgeCalls = [];
+  const pageCalls = [];
+  const consoleEntries = [];
+  const effective = [];
+  let settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: true, redirectToNewChat: true };
+  const bridge = {
+    generate: async (args) => {
+      bridgeCalls.push(args);
+      return { content: 'Fresh chat reply', finishReason: 'stop', chatId: 'new-chat' };
+    },
+  };
+  const runPageChat = async (args) => {
+    pageCalls.push(args);
+    return {
+      content: 'Open chat reply',
+      finishReason: 'stop',
+      chatId: 'open-chat',
+      characterName: 'Vanessa',
+      personaName: 'Hatashi',
+      generation: {
+        temperature: 0.7,
+        maxNewTokens: 350,
+        contextLength: 9001,
+        profile: null,
+        sources: {
+          temperature: 'janitorai-page',
+          maxNewTokens: 'janitorai-page',
+          contextLength: 'janitorai-page',
+        },
+        requestOverrides: null,
+      },
+    };
+  };
+  const server = createOpenAiServer({
+    bridge,
+    getSettings: () => settings,
+    runPageChat,
+    onConsole: (entry) => consoleEntries.push(entry),
+    onEffective: (info) => effective.push(info),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (body) => fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    let res = await post(userRequest());
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).choices[0].message.content, 'Fresh chat reply');
+    assert.equal(bridgeCalls.length, 1);
+    assert.equal(pageCalls.length, 0);
+    const promptDetails = Object.fromEntries(consoleEntries[0].details.map((detail) => [detail.label, detail.value]));
+    assert.equal(promptDetails['Chat mode'], 'Start a new JanitorAI chat');
+
+    settings = { ...settings, sendNewChat: false };
+    consoleEntries.length = 0;
+    res = await post(userRequest());
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).choices[0].message.content, 'Open chat reply');
+    assert.equal(bridgeCalls.length, 1);
+    assert.equal(pageCalls.length, 1);
+    assert.equal(pageCalls[0].prompt, 'The newest prompt');
+    assert.ok(pageCalls[0].signal);
+    const openPromptDetails = Object.fromEntries(consoleEntries[0].details.map((detail) => [detail.label, detail.value]));
+    assert.equal(openPromptDetails['Chat mode'], 'Send in the open JanitorAI chat');
+    const replyDetails = Object.fromEntries(consoleEntries[1].details.map((detail) => [detail.label, detail.value]));
+    assert.equal(replyDetails['JanitorAI chat'], 'open-chat');
+    assert.equal(replyDetails.Bot, 'Vanessa');
+    assert.equal(replyDetails.Persona, 'Hatashi');
+    assert.equal(replyDetails['Effective temperature'], '0.7 (open JanitorAI page)');
+    assert.equal(replyDetails['Effective max tokens'], '350 (open JanitorAI page)');
+    assert.equal(replyDetails['Context limit'], '9001');
+    assert.deepEqual(effective.at(-1), {
+      channel: 'chat',
+      temperature: 0.7,
+      maxNewTokens: 350,
+      contextLength: 9001,
+      profile: null,
+      sources: {
+        temperature: 'janitorai-page',
+        maxNewTokens: 'janitorai-page',
+        contextLength: 'janitorai-page',
+      },
+      requestOverrides: null,
+    });
+
+    consoleEntries.length = 0;
+    res = await post(userRequest({ stream: true }));
+    assert.equal(res.status, 200);
+    const sse = await res.text();
+    assert.match(sse, /"content":"Open chat reply"/);
+    assert.match(sse, /"finish_reason":"stop"/);
+    assert.match(sse, /data: \[DONE\]\n\n$/);
+    assert.equal(pageCalls.length, 2);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('returns PAGE_CHAT_UNAVAILABLE when open-chat mode has no page runner', async () => {
+  let settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(userRequest()),
+    });
+    assert.equal(res.status, 503);
+    const json = await res.json();
+    assert.equal(json.error.code, 'PAGE_CHAT_UNAVAILABLE');
+    assert.match(json.error.message, /Open-chat mode is not available/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('maps open-chat page errors to OpenAI-style responses', async () => {
+  const consoleEntries = [];
+  await withServer(
+    null,
+    { sendNewChat: false },
+    async ({ base }) => {
+      const res = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(userRequest()),
+      });
+      assert.equal(res.status, 409);
+      const json = await res.json();
+      assert.equal(json.error.type, 'bridge_error');
+      assert.equal(json.error.code, 'BUSY');
+    },
+    {
+      runPageChat: async () => {
+        throw new BridgeError('JanitorAI is busy in the open chat.', { code: 'BUSY', status: 409 });
+      },
+      onConsole: (entry) => consoleEntries.push(entry),
+    },
+  );
+  const failed = consoleEntries.find((entry) => entry.kind === 'error');
+  assert.equal(failed.title, 'Generation failed');
+  assert.match(failed.error, /busy in the open chat/);
+});
+
 test('records prompts, replies, and effective generation info in the console', async () => {
   const entries = [];
   const effective = [];
@@ -860,7 +1025,7 @@ test('serializes concurrent prompts', async () => {
     getSettings: () => ({ apiKey: '', syncGenerationSettings: false }),
     queue,
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await listenForTest(server);
   const { port } = server.address();
   try {
     const send = (prompt) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {

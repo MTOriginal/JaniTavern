@@ -15,8 +15,13 @@
   <body>
     <main class="sheet">
       <header class="masthead">
-        <h1>JaniTavern</h1>
-        <p class="purpose">Bridges SillyTavern to JanitorAI through a fresh chat for every prompt.</p>
+        <div class="masthead-row">
+          <div>
+            <h1>JaniTavern</h1>
+            <p class="purpose" id="purpose">Bridges SillyTavern to JanitorAI through a fresh chat for every prompt.</p>
+          </div>
+          <button type="button" class="quiet" id="open-settings" aria-haspopup="dialog" aria-controls="settings-dialog">Settings</button>
+        </div>
       </header>
 
       <section class="block" aria-labelledby="connection-heading">
@@ -83,37 +88,7 @@
           <p class="row-detail" id="server-status">Starting local server.</p>
         </div>
 
-        <form id="settings-form" novalidate>
-          <div class="field">
-            <label for="port">Port</label>
-            <input id="port" name="port" type="number" inputmode="numeric" min="1024" max="65535" step="1" />
-            <p class="hint">Changes on 1024 to 65535 apply after saving and briefly restart the server.</p>
-          </div>
-
-          <div class="field">
-            <label for="api-key">API key (optional)</label>
-            <input id="api-key" name="apiKey" type="text" autocomplete="off" spellcheck="false" placeholder="Leave empty to accept any key" />
-            <p class="hint">When set, requests must send it as a Bearer token or x-api-key header.</p>
-          </div>
-
-          <div class="check">
-            <input id="allow-lan" name="allowLan" type="checkbox" aria-describedby="allow-lan-hint" />
-            <label for="allow-lan">Allow connections from other devices on my local network</label>
-          </div>
-          <p class="hint check-hint" id="allow-lan-hint">Lets SillyTavern on another device reach chat completions, prompt helpers, and generation sync. Set an API key if other people use your network.</p>
-
-          <div class="check">
-            <input id="sync-settings" name="syncGenerationSettings" type="checkbox" />
-            <label for="sync-settings">Apply temperature and max tokens from each SillyTavern request</label>
-          </div>
-
-          <p class="form-error" id="settings-error" role="alert" hidden></p>
-
-          <div class="actions">
-            <button type="submit" class="primary" id="save-settings">Save settings</button>
-            <span class="saved-note" id="saved-note" role="status" aria-live="polite"></span>
-          </div>
-        </form>
+        <p class="settings-summary" id="settings-summary"></p>
       </section>
 
       <section class="block" aria-labelledby="console-heading">
@@ -139,5 +114,65 @@
         <p>Made by <a id="credit-link" href="https://github.com/MTOriginal" rel="noreferrer">MTOriginal</a></p>
       </footer>
     </main>
+
+    <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-heading">
+      <form id="settings-form" novalidate>
+        <div class="dialog-head">
+          <h2 id="settings-heading">Settings</h2>
+          <button type="button" class="quiet small" id="close-settings">Close</button>
+        </div>
+
+        <fieldset class="settings-group">
+          <legend>Chat behavior</legend>
+
+          <div class="check">
+            <input id="send-new-chat" name="sendNewChat" type="checkbox" aria-describedby="send-new-chat-hint" />
+            <label for="send-new-chat">Start a new JanitorAI chat for every prompt</label>
+          </div>
+          <p class="hint check-hint" id="send-new-chat-hint">On, each SillyTavern request creates a new chat with the active bot. Off, JaniTavern types the prompt into the open JanitorAI chat and clicks its Send button, like the prompt helpers.</p>
+
+          <div class="check" id="redirect-check">
+            <input id="redirect-new-chat" name="redirectToNewChat" type="checkbox" aria-describedby="redirect-new-chat-hint" />
+            <label for="redirect-new-chat">Switch the JanitorAI window to each new chat</label>
+          </div>
+          <p class="hint check-hint" id="redirect-new-chat-hint">Only applies when every prompt starts a new chat. Off, replies are still saved to new chats, but the JanitorAI window stays on the chat that is open.</p>
+        </fieldset>
+
+        <fieldset class="settings-group">
+          <legend>Connection</legend>
+
+          <div class="field">
+            <label for="port">Port</label>
+            <input id="port" name="port" type="number" inputmode="numeric" min="1024" max="65535" step="1" />
+            <p class="hint">Changes on 1024 to 65535 apply after saving and briefly restart the server.</p>
+          </div>
+
+          <div class="field">
+            <label for="api-key">API key (optional)</label>
+            <input id="api-key" name="apiKey" type="text" autocomplete="off" spellcheck="false" placeholder="Leave empty to accept any key" />
+            <p class="hint">When set, requests must send it as a Bearer token or x-api-key header.</p>
+          </div>
+
+          <div class="check">
+            <input id="allow-lan" name="allowLan" type="checkbox" aria-describedby="allow-lan-hint" />
+            <label for="allow-lan">Allow connections from other devices on my local network</label>
+          </div>
+          <p class="hint check-hint" id="allow-lan-hint">Lets SillyTavern on another device reach chat completions, prompt helpers, and generation sync. Set an API key if other people use your network.</p>
+
+          <div class="check">
+            <input id="sync-settings" name="syncGenerationSettings" type="checkbox" />
+            <label for="sync-settings">Apply temperature and max tokens from each SillyTavern request</label>
+          </div>
+        </fieldset>
+
+        <p class="form-error" id="settings-error" role="alert" hidden></p>
+
+        <div class="actions dialog-actions">
+          <button type="submit" class="primary" id="save-settings">Save settings</button>
+          <button type="button" class="quiet" id="cancel-settings">Cancel</button>
+          <span class="saved-note" id="saved-note" role="status" aria-live="polite"></span>
+        </div>
+      </form>
+    </dialog>
   </body>
 </html>

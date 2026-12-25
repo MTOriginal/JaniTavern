@@ -7,6 +7,8 @@ export const DEFAULT_SETTINGS = {
   port: 7777,
   allowLan: false,
   syncGenerationSettings: false,
+  sendNewChat: true,
+  redirectToNewChat: true,
   janitorConfig: JANITOR_DEFAULT_CONFIG,
 };
 
@@ -26,6 +28,18 @@ function mergeSettings(base, patch) {
       ...clone(patch?.janitorConfig?.generation_settings ?? {}),
     },
   };
+  return out;
+}
+
+export function sanitizeSettingsPatch(patch) {
+  const out = {};
+  if (!patch || typeof patch !== 'object') return out;
+  if (typeof patch.apiKey === 'string') out.apiKey = patch.apiKey.trim();
+  if (Number.isInteger(patch.port) && patch.port >= 1024 && patch.port <= 65535) out.port = patch.port;
+  if (typeof patch.allowLan === 'boolean') out.allowLan = patch.allowLan;
+  if (typeof patch.syncGenerationSettings === 'boolean') out.syncGenerationSettings = patch.syncGenerationSettings;
+  if (typeof patch.sendNewChat === 'boolean') out.sendNewChat = patch.sendNewChat;
+  if (typeof patch.redirectToNewChat === 'boolean') out.redirectToNewChat = patch.redirectToNewChat;
   return out;
 }
 

@@ -283,6 +283,7 @@ export function createOpenAiServer({
   onEffective = () => {},
   syncGenerationSettings = null,
   runHelper = null,
+  runPageChat = null,
   getEffectiveSettings = null,
 }) {
   const server = http.createServer(async (req, res) => {
@@ -455,7 +456,7 @@ export function createOpenAiServer({
       }
 
       if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
-        await handleChatCompletions(req, res, { bridge, queue, getSettings, onLog, onConsole, onEffective });
+        await handleChatCompletions(req, res, { bridge, queue, getSettings, onLog, onConsole, onEffective, runPageChat });
         return;
       }
 
@@ -586,7 +587,7 @@ async function handleHelper(req, res, { runHelper, queue, onLog, onConsole, onEf
   }
 }
 
-async function handleChatCompletions(req, res, { bridge, queue, getSettings, onLog, onConsole, onEffective }) {
+async function handleChatCompletions(req, res, { bridge, queue, getSettings, onLog, onConsole, onEffective, runPageChat }) {
   const body = await readJsonBody(req);
   if (!Array.isArray(body.messages)) {
     sendApiError(res, 400, '`messages` must be an array.');
@@ -606,6 +607,15 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
   const stream = body.stream === true;
   const model = typeof body.model === 'string' && body.model ? body.model : MODEL_ID;
   const settings = getSettings();
+  const sendInOpenChat = settings.sendNewChat === false;
+  if (sendInOpenChat && typeof runPageChat !== 'function') {
+    sendApiError(res, 503, 'Open-chat mode is not available. Turn on "Start a new JanitorAI chat for every prompt" in Settings, or restart JaniTavern.', {
+      type: 'bridge_error',
+      code: 'PAGE_CHAT_UNAVAILABLE',
+    });
+    return;
+  }
+  const generate = (args) => (sendInOpenChat ? runPageChat(args) : bridge.generate(args));
   const overrides = {};
   if (settings.syncGenerationSettings) {
     if (typeof body.temperature === 'number') overrides.temperature = body.temperature;
@@ -621,6 +631,7 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
     prompt,
     details: [
       { label: 'Channel', value: 'SillyTavern chat completion' },
+      { label: 'Chat mode', value: sendInOpenChat ? 'Send in the open JanitorAI chat' : 'Start a new JanitorAI chat' },
       { label: 'Model', value: model },
       { label: 'Response mode', value: stream ? 'streamed' : 'complete' },
       { label: 'Messages in request', value: summarizeRoles(body.messages) },
@@ -659,7 +670,7 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
     };
     try {
       const result = await queue.run(
-        () => bridge.generate({ prompt, signal: abort.signal, overrides, onDelta: sendDelta }),
+        () => generate({ prompt, signal: abort.signal, overrides, onDelta: sendDelta }),
         abort.signal,
       );
       if (abort.signal.aborted) return;
@@ -737,7 +748,7 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
 
   try {
     const result = await queue.run(
-      () => bridge.generate({ prompt, signal: abort.signal, overrides }),
+      () => generate({ prompt, signal: abort.signal, overrides }),
       abort.signal,
     );
     if (abort.signal.aborted) return;

@@ -47,6 +47,18 @@ body {
   margin-bottom: 8px;
 }
 
+.masthead-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.masthead-row #open-settings {
+  flex: none;
+  margin-top: 2px;
+}
+
 .masthead h1 {
   margin: 0;
   font-family: var(--serif);
@@ -272,6 +284,90 @@ summary:focus-visible {
 
 .check label {
   cursor: pointer;
+}
+
+.check input:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.check.is-disabled label,
+.hint.is-disabled {
+  opacity: 0.6;
+}
+
+.settings-summary {
+  margin: 10px 0 0;
+  padding-top: 10px;
+  border-top: 1px dashed var(--rule);
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+.settings-dialog {
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--rule-strong);
+  border-radius: 6px;
+  background: var(--paper-raised);
+  color: var(--ink);
+  box-shadow: 0 18px 48px rgba(35, 31, 26, 0.28);
+}
+
+.settings-dialog::backdrop {
+  background: rgba(35, 31, 26, 0.46);
+}
+
+.settings-dialog form {
+  max-height: calc(100vh - 34px);
+  padding: 20px 22px 22px;
+  overflow-y: auto;
+}
+
+.dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 2px solid var(--ink);
+}
+
+.dialog-head h2 {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.settings-group {
+  min-width: 0;
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+}
+
+.settings-group legend {
+  margin-bottom: 8px;
+  padding: 0;
+  font-family: var(--serif);
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.settings-group .check {
+  margin-top: 10px;
+}
+
+.dialog-actions {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--rule);
 }
 
 .form-error {
@@ -515,6 +611,10 @@ summary:focus-visible {
   }
 
   .block {
+    padding: 16px 14px 18px;
+  }
+
+  .settings-dialog form {
     padding: 16px 14px 18px;
   }
 

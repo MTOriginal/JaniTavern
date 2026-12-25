@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_SETTINGS, SettingsStore } from '../src/config.js';
+import { DEFAULT_SETTINGS, SettingsStore, sanitizeSettingsPatch } from '../src/config.js';
 
 test('Settings default to loopback only and persist allowLan', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'janitavern-'));
@@ -23,4 +23,51 @@ test('Settings default to loopback only and persist allowLan', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Settings keep new-chat and page-switch behavior on by default and persist both toggles', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'janitavern-'));
+  try {
+    const file = path.join(dir, 'settings.json');
+    const store = new SettingsStore(file);
+    assert.equal(DEFAULT_SETTINGS.sendNewChat, true);
+    assert.equal(DEFAULT_SETTINGS.redirectToNewChat, true);
+    assert.equal(store.get().sendNewChat, true);
+    assert.equal(store.get().redirectToNewChat, true);
+
+    store.update({ sendNewChat: false, redirectToNewChat: false });
+    const reloaded = new SettingsStore(file);
+    assert.equal(reloaded.get().sendNewChat, false);
+    assert.equal(reloaded.get().redirectToNewChat, false);
+
+    reloaded.update({ redirectToNewChat: true });
+    assert.equal(new SettingsStore(file).get().sendNewChat, false);
+    assert.equal(new SettingsStore(file).get().redirectToNewChat, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sanitizeSettingsPatch accepts only valid chat behavior booleans', () => {
+  assert.deepEqual(
+    sanitizeSettingsPatch({
+      sendNewChat: false,
+      redirectToNewChat: false,
+      port: 8080,
+      allowLan: true,
+      syncGenerationSettings: true,
+      apiKey: '  key  ',
+      ignored: 'value',
+    }),
+    {
+      apiKey: 'key',
+      port: 8080,
+      allowLan: true,
+      syncGenerationSettings: true,
+      sendNewChat: false,
+      redirectToNewChat: false,
+    },
+  );
+  assert.deepEqual(sanitizeSettingsPatch({ sendNewChat: 'no', redirectToNewChat: 0, port: 80 }), {});
+  assert.deepEqual(sanitizeSettingsPatch(null), {});
 });
