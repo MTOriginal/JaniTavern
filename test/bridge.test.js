@@ -170,7 +170,9 @@ test('Bridge creates a fresh chat, saves the prompt, generates, and saves the re
     onLog: (level, message) => logs.push(`${level}: ${message}`),
   });
 
-  const result = await bridge.generate({ prompt: 'fresh prompt' });
+  const deltas = [];
+  const result = await bridge.generate({ prompt: 'fresh prompt', onDelta: (text) => deltas.push(text) });
+  assert.deepEqual(deltas, ['Hello ', 'there.']);
   assert.equal(result.content, 'Hello there.');
   assert.equal(result.thinking, 'Let me think.');
   assert.equal(result.finishReason, 'stop');

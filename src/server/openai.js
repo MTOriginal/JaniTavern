@@ -214,19 +214,26 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
     const keepalive = setInterval(() => {
       if (!res.writableEnded) res.write(': keepalive\n\n');
     }, 10000);
+    let sawDelta = false;
+    const sendDelta = (text) => {
+      if (!text || res.writableEnded) return;
+      sawDelta = true;
+      writeEvent(res, {
+        id: completionId,
+        object: 'chat.completion.chunk',
+        created,
+        model,
+        choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+      });
+    };
     try {
       const result = await queue.run(
-        () => bridge.generate({ prompt, signal: abort.signal, overrides }),
+        () => bridge.generate({ prompt, signal: abort.signal, overrides, onDelta: sendDelta }),
         abort.signal,
       );
-      for (const piece of splitForStream(result.content)) {
-        writeEvent(res, {
-          id: completionId,
-          object: 'chat.completion.chunk',
-          created,
-          model,
-          choices: [{ index: 0, delta: { content: piece }, finish_reason: null }],
-        });
+      if (abort.signal.aborted) return;
+      if (!sawDelta) {
+        for (const piece of splitForStream(result.content)) sendDelta(piece);
       }
       writeEvent(res, {
         id: completionId,

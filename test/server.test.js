@@ -121,6 +121,49 @@ test('streams OpenAI chat.completion.chunk events and ends with [DONE]', async (
   });
 });
 
+test('sends bridge deltas as they arrive instead of waiting for the full reply', async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  await withServer(async ({ onDelta }) => {
+    onDelta('First ');
+    await gate;
+    onDelta('second');
+    return { content: 'First second', finishReason: 'stop' };
+  }, {}, async ({ base }) => {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(userRequest({ stream: true })),
+      signal: AbortSignal.timeout(2000),
+    });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    try {
+      while (!text.includes('First ')) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+      }
+      assert.match(text, /"content":"First "/);
+      assert.doesNotMatch(text, /second/);
+      release();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+      }
+    } finally {
+      release();
+    }
+    assert.match(text, /"content":"second"/);
+    assert.match(text, /"finish_reason":"stop"/);
+    assert.match(text, /data: \[DONE\]\n\n$/);
+  });
+});
+
 test('reports stream failures as an SSE error event followed by [DONE]', async () => {
   await withServer(async () => {
     throw new JanitorError('Session expired', { status: 401, code: 'UNAUTHORIZED' });

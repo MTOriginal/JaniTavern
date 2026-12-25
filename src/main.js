@@ -6,6 +6,7 @@ import { JanitorClient } from './janitor/client.js';
 import { Bridge } from './bridge.js';
 import { createOpenAiServer } from './server/openai.js';
 import { ORIGIN, SUPABASE_ANON_KEY, SUPABASE_STORAGE_KEY, SUPABASE_URL } from './janitor/constants.js';
+import { sessionFromCookies, sessionFromJson } from './janitor/session.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PARTITION = 'persist:janitorai';
@@ -71,44 +72,46 @@ function broadcastState() {
   }
 }
 
-async function readPageSession() {
-  const readTokenScript = `(() => {
-    try {
-      const base = localStorage.getItem(${JSON.stringify(SUPABASE_STORAGE_KEY)});
-      if (base != null) return base;
-      // Supabase splits large sessions across numbered keys.
-      const first = localStorage.getItem(${JSON.stringify(`${SUPABASE_STORAGE_KEY}.0`)});
-      if (first == null) return null;
-      let combined = first;
-      for (let i = 1; i < 8; i += 1) {
-        const part = localStorage.getItem(${JSON.stringify(SUPABASE_STORAGE_KEY)} + '.' + i);
-        if (part == null) break;
-        combined += part;
-      }
-      return combined;
-    } catch {
-      return null;
+let lastBrowserSession = null;
+let accountRefreshInFlight = false;
+
+const READ_LOCAL_TOKEN_SCRIPT = `(() => {
+  try {
+    const base = localStorage.getItem(${JSON.stringify(SUPABASE_STORAGE_KEY)});
+    if (base != null) return { ok: true, value: base };
+    const first = localStorage.getItem(${JSON.stringify(`${SUPABASE_STORAGE_KEY}.0`)});
+    if (first == null) return { ok: true, value: null };
+    let combined = first;
+    for (let i = 1; i < 16; i += 1) {
+      const part = localStorage.getItem(${JSON.stringify(SUPABASE_STORAGE_KEY)} + '.' + i);
+      if (part == null) break;
+      combined += part;
     }
-  })()`;
-  for (const contents of liveJanitorContents()) {
-    const pageUrl = contents.getURL();
-    if (!pageUrl.startsWith(ORIGIN)) continue;
-    const raw = await contents.executeJavaScript(readTokenScript, false).catch(() => null);
-    if (raw == null) continue;
-    try {
-      const data = JSON.parse(raw);
-      if (!data?.access_token) continue;
-      return {
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token ?? null,
-        expiresAt: typeof data.expires_at === 'number' ? data.expires_at : 0,
-        userId: data.user?.id ?? null,
-      };
-    } catch {
-      // Malformed storage is treated as signed out.
-    }
+    return { ok: true, value: combined };
+  } catch {
+    return { ok: false };
   }
-  return null;
+})()`;
+
+async function readBrowserSession() {
+  try {
+    const cookies = await janitorSession.cookies.get({ url: ORIGIN });
+    const session = sessionFromCookies(cookies);
+    if (session) return { status: 'signedIn', session };
+  } catch {
+    // Fall through to the page storage check.
+  }
+  let sawReadablePage = false;
+  for (const contents of liveJanitorContents()) {
+    if (!contents.getURL().startsWith(ORIGIN)) continue;
+    const result = await contents.executeJavaScript(READ_LOCAL_TOKEN_SCRIPT, false).catch(() => null);
+    if (!result?.ok) continue;
+    sawReadablePage = true;
+    const session = sessionFromJson(result.value);
+    if (session) return { status: 'signedIn', session };
+  }
+  // Only call it signed out when a loaded JanitorAI page was actually readable.
+  return { status: sawReadablePage ? 'signedOut' : 'unknown' };
 }
 
 async function refreshAuthToken() {
@@ -143,9 +146,21 @@ async function refreshAuthToken() {
 }
 
 async function getAuthSession() {
-  const page = await readPageSession();
-  if (page?.accessToken) {
-    auth = { ...(auth ?? {}), ...page };
+  const browser = await readBrowserSession();
+  if (browser.status === 'signedIn') {
+    const next = browser.session;
+    const changed =
+      !lastBrowserSession ||
+      lastBrowserSession.accessToken !== next.accessToken ||
+      lastBrowserSession.refreshToken !== next.refreshToken;
+    if (changed) {
+      lastBrowserSession = { accessToken: next.accessToken, refreshToken: next.refreshToken };
+      // Do not replace tokens we refreshed in memory with an older browser copy.
+      if (!auth || auth.accessToken !== next.accessToken) auth = { ...next };
+    }
+  } else if (browser.status === 'signedOut') {
+    auth = null;
+    lastBrowserSession = null;
   }
   const now = Math.floor(Date.now() / 1000);
   if (auth?.accessToken && (auth.expiresAt === 0 || auth.expiresAt - 60 > now)) return auth;
@@ -157,11 +172,12 @@ async function getAuthSession() {
 }
 
 async function refreshAccount() {
+  if (accountRefreshInFlight) return;
+  accountRefreshInFlight = true;
   try {
     const current = await getAuthSession();
     if (!current?.accessToken) {
-      if (auth) {
-        auth = null;
+      if (account || target) {
         account = null;
         accountToken = null;
         target = null;
@@ -188,6 +204,8 @@ async function refreshAccount() {
     broadcastState();
   } catch (err) {
     log('debug', `Account check: ${err.message}`);
+  } finally {
+    accountRefreshInFlight = false;
   }
 }
 
@@ -377,6 +395,7 @@ function registerIpc() {
     accountToken = null;
     target = null;
     pendingChatLookup = null;
+    lastBrowserSession = null;
     try {
       await janitorSession.clearStorageData();
     } catch (err) {
@@ -419,6 +438,7 @@ app.whenReady().then(async () => {
   });
   registerIpc();
   createControlWindow();
+  createJanitorWindow();
   await startServer();
   statusTimer = setInterval(() => {
     if (liveJanitorContents().length > 0) refreshAccount();

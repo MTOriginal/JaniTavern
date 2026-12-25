@@ -17,13 +17,16 @@ npm install
 npm start
 ```
 
-In the JaniTavern window:
+The JanitorAI window opens with the app. In it:
 
-1. Choose **Open JanitorAI**, complete the Cloudflare check, and sign in.
+1. Complete the Cloudflare check and sign in if you have not already.
 2. Open any character chat. JaniTavern picks up that bot as the active target; each
    prompt still goes to a brand-new chat with that bot and the chat's persona.
-3. Optionally set an API key and toggle whether SillyTavern's temperature and max
-   tokens should be applied to JanitorAI generations, then save.
+3. If you close the JanitorAI window, reopen it from **Open JanitorAI** in the
+   control panel.
+
+Optionally set an API key in the control panel and toggle whether SillyTavern's
+temperature and max tokens should be applied to JanitorAI generations, then save.
 
 In SillyTavern: **Chat Completion -> Custom (OpenAI-compatible)**, Base URL
 `http://127.0.0.1:7777/v1`, model `janitorai`, API key only if one was set in
@@ -32,12 +35,14 @@ JaniTavern.
 ## How a request is handled
 
 1. `POST /v1/chat/completions` takes the last `user` message from `messages`.
-2. The JanitorAI client reads the Supabase session from the embedded browser,
-   loads your profile and personas, and creates a new chat for the active character.
+2. The JanitorAI client reads the Supabase session from the embedded browser's
+   cookie jar, loads your profile and personas, and creates a new chat for the
+   active character.
 3. The prompt is saved as a main user message, then submitted to JanitorAI's
    `/generateAlpha` stream with the same request shape the web app uses.
-4. The reply is returned as a normal or streamed completion and saved to the fresh
-   chat on a best-effort basis. Requests are serialized, so concurrent prompts queue.
+4. Reply text is forwarded as it streams in and returned as a normal or streamed
+   completion, then saved to the fresh chat on a best-effort basis. Requests are
+   serialized, so concurrent prompts queue.
 
 ## Layout
 
@@ -49,8 +54,9 @@ JaniTavern.
 
 ## Status
 
-Core bridge is implemented and covered by unit tests. Live validation against an
-authenticated JanitorAI session (Cloudflare check, login, chat detection, and a real
-generation) is the next step.
+The core bridge is implemented, unit-tested, and validated against a signed-in
+JanitorAI account: chat detection, fresh-chat creation, persona selection, prompt
+saving, live streaming from `/generateAlpha`, and saving the bot reply all work
+end to end.
 
 Design direction for the control panel lives in `DESIGN.md`.

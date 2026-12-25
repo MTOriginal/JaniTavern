@@ -35,7 +35,7 @@ export class Bridge {
     this.onLog = onLog ?? (() => {});
   }
 
-  async generate({ prompt, signal, overrides } = {}) {
+  async generate({ prompt, signal, overrides, onDelta } = {}) {
     const text = typeof prompt === 'string' ? prompt.trim() : '';
     if (!text) throw new BridgeError('The request has no user prompt.', { code: 'EMPTY_PROMPT', status: 400 });
 
@@ -127,8 +127,10 @@ export class Bridge {
     let generationRequestId = null;
     let modelVersion = null;
     for await (const event of this.client.streamGenerate({ body, signal })) {
-      if (event.type === 'content') content += event.text;
-      else if (event.type === 'thinking') thinking += event.text;
+      if (event.type === 'content') {
+        content += event.text;
+        if (typeof onDelta === 'function') onDelta(event.text);
+      } else if (event.type === 'thinking') thinking += event.text;
       else if (event.type === 'finish') finishReason = event.reason;
       else if (event.type === 'meta') {
         generationRequestId = event.generationRequestId ?? generationRequestId;
