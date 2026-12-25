@@ -3,13 +3,70 @@
   "version": "0.1.0",
   "private": true,
   "description": "Local desktop bridge that connects SillyTavern to JanitorAI through an OpenAI-compatible endpoint.",
+  "author": "MTOriginal",
+  "homepage": "https://github.com/MTOriginal/JaniTavern",
   "type": "module",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test"
+    "test": "node --test",
+    "dist:win": "electron-builder --win",
+    "dist:installer": "electron-builder --win nsis",
+    "dist:portable": "electron-builder --win portable",
+    "dist:zip": "electron-builder --win zip"
+  },
+  "build": {
+    "appId": "com.mtoriginal.janitavern",
+    "productName": "JaniTavern",
+    "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
+    "directories": {
+      "output": "dist",
+      "buildResources": "src/ui"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "src/ui/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "${productName}-Setup-${version}.${ext}",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "installerIcon": "src/ui/icon.ico",
+      "uninstallerIcon": "src/ui/icon.ico",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "JaniTavern"
+    },
+    "portable": {
+      "artifactName": "${productName}-Portable-${version}.${ext}"
+    }
   },
   "devDependencies": {
-    "electron": "^45.8.2"
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
   }
 }

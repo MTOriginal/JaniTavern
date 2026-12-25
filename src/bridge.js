@@ -1,6 +1,7 @@
 import { buildGenerateBody } from './janitor/payload.js';
 import { JanitorError } from './janitor/client.js';
 import { DEFAULT_GENERATION_SETTINGS } from './janitor/constants.js';
+import { deriveAccountPlan } from './janitor/plan.js';
 
 export class BridgeError extends Error {
   constructor(message, { code, status } = {}) {
@@ -51,6 +52,7 @@ export class Bridge {
 
     const settings = this.getConfig();
     const profile = normalizeProfile(await this.client.getProfile());
+    const plan = deriveAccountPlan(profile);
     const liveConfig = profile.config && typeof profile.config === 'object' ? profile.config : {};
     const liveGeneration =
       liveConfig.generation_settings && typeof liveConfig.generation_settings === 'object'
@@ -61,7 +63,7 @@ export class Bridge {
     const sources = {
       temperature: numberOrNull(liveGeneration?.temperature) != null ? 'janitorai-profile' : 'defaults',
       maxNewTokens: numberOrNull(liveGeneration?.max_new_token) != null ? 'janitorai-profile' : 'defaults',
-      contextLength: numberOrNull(liveGeneration?.context_length) != null ? 'janitorai-profile' : 'defaults',
+      contextLength: 'janitorai-plan',
     };
 
     const localGeneration = settings.janitorConfig?.generation_settings ?? {};
@@ -89,6 +91,16 @@ export class Bridge {
       ...liveConfig,
       generation_settings: generation,
     };
+
+    // The JanitorAI API context window comes from the account plan, not the proxy context_length slider.
+    const usesJanitorApi = (userConfig.api ?? 'janitor') === 'janitor';
+    const contextLength = usesJanitorApi
+      ? plan.contextLimit
+      : numberOrNull(baseGeneration.context_length) ?? plan.contextLimit;
+    if (!usesJanitorApi) {
+      sources.contextLength =
+        numberOrNull(liveGeneration?.context_length) != null ? 'janitorai-profile' : 'defaults';
+    }
 
     const personas = await this.client.getPersonas();
     // The persona picker only changes local page state, so read it from the open chat page.
@@ -210,11 +222,11 @@ export class Bridge {
       generation: {
         temperature: numberOrNull(generation.temperature),
         maxNewTokens: numberOrNull(generation.max_new_token),
-        contextLength: numberOrNull(generation.context_length),
+        contextLength,
         profile: {
           temperature: numberOrNull(baseGeneration.temperature),
           maxNewTokens: numberOrNull(baseGeneration.max_new_token),
-          contextLength: numberOrNull(baseGeneration.context_length),
+          contextLength,
         },
         sources,
         requestOverrides: {

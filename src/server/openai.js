@@ -163,6 +163,8 @@ function sourceLabel(source) {
   switch (source) {
     case 'janitorai-profile':
       return 'JanitorAI profile';
+    case 'janitorai-plan':
+      return 'JanitorAI plan';
     case 'janitorai-page':
       return 'open JanitorAI page';
     case 'sillytavern-sync':
@@ -181,7 +183,7 @@ function generationDetails(generation) {
   const details = [
     { label: 'Effective temperature', value: `${formatSetting(generation.temperature)} (${sourceLabel(generation.sources?.temperature)})` },
     { label: 'Effective max tokens', value: `${formatSetting(generation.maxNewTokens)} (${sourceLabel(generation.sources?.maxNewTokens)})` },
-    { label: 'Context length', value: formatSetting(generation.contextLength) },
+    { label: 'Context limit', value: formatSetting(generation.contextLength) },
   ];
   if (
     generation.profile &&
@@ -506,7 +508,7 @@ async function handleHelper(req, res, { runHelper, queue, onLog, onConsole, onEf
           ? [
               { label: 'Effective temperature', value: formatSetting(generation.temperature) },
               { label: 'Effective max tokens', value: formatSetting(generation.maxNewTokens) },
-              { label: 'Context length', value: formatSetting(generation.contextLength) },
+              { label: 'Context limit', value: formatSetting(generation.contextLength) },
               { label: 'Settings source', value: 'Open JanitorAI page at generation time' },
             ]
           : [{ label: 'Settings source', value: 'JanitorAI page (settings unavailable)' }]),

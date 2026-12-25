@@ -4,10 +4,11 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>JaniTavern</title>
+    <link rel="icon" type="image/png" href="icon.png" />
     <link rel="stylesheet" href="styles.css" />
     <script src="app.js" defer></script>
   </head>
@@ -59,14 +60,6 @@
           <div class="row-text">
             <p class="row-title" id="local-generation-title">SillyTavern sync</p>
             <p class="row-detail" id="local-generation-detail">Temperature and max token overrides are off.</p>
-          </div>
-        </div>
-
-        <div class="row">
-          <span class="marker" id="last-generation-marker" aria-hidden="true"></span>
-          <div class="row-text">
-            <p class="row-title" id="last-generation-title">Last generation</p>
-            <p class="row-detail" id="last-generation-detail">Nothing has been generated yet.</p>
           </div>
         </div>
       </section>
@@ -141,6 +134,10 @@
         <ol class="log" id="log" aria-live="polite"></ol>
         <p class="empty-log" id="empty-log">Nothing yet. Events appear here as you connect and send prompts.</p>
       </section>
+
+      <footer class="footer">
+        <p>Made by <a id="credit-link" href="https://github.com/MTOriginal" rel="noreferrer">MTOriginal</a></p>
+      </footer>
     </main>
   </body>
 </html>

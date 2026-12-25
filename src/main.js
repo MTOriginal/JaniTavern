@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, clipboard, ipcMain, session } from 'electron';
+import { app, BrowserWindow, Menu, clipboard, ipcMain, session, shell } from 'electron';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SettingsStore } from './config.js';
@@ -6,15 +6,24 @@ import { JanitorClient } from './janitor/client.js';
 import { Bridge, BridgeError } from './bridge.js';
 import { createOpenAiServer } from './server/openai.js';
 import { ORIGIN, SUPABASE_ANON_KEY, SUPABASE_STORAGE_KEY, SUPABASE_URL } from './janitor/constants.js';
+import { FREE_CONTEXT_LIMIT, PLUS_CONTEXT_LIMIT, deriveAccountPlan } from './janitor/plan.js';
 import { sessionFromCookies, sessionFromJson } from './janitor/session.js';
 import { lanUrls } from './network.js';
 import { createConsoleStore } from './console.js';
 import { redactText } from './lib/redact.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_ID = 'com.mtoriginal.janitavern';
+const USER_DATA_FOLDER = 'JaniTavern';
 const PARTITION = 'persist:janitorai';
 const HELPER_TIMEOUT_MS = 120000;
 const EFFECTIVE_REFRESH_MS = 12000;
+
+app.setPath('userData', path.join(app.getPath('appData'), USER_DATA_FOLDER));
+
+function windowIcon() {
+  return path.join(__dirname, 'ui', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+}
 
 let settingsStore;
 let janitorSession;
@@ -40,12 +49,12 @@ const EMPTY_ACCOUNT_GENERATION = {
   temperature: null,
   maxNewTokens: null,
   contextLength: null,
+  plan: null,
   source: null,
   checkedAt: null,
   error: null,
 };
 let effectiveAccount = { ...EMPTY_ACCOUNT_GENERATION };
-let lastUsedGeneration = null;
 let effectiveRefreshAt = 0;
 let effectiveRefreshInFlight = null;
 
@@ -86,7 +95,15 @@ function stateSnapshot() {
   const settings = settingsStore.get();
   return {
     account: auth?.accessToken
-      ? { signedIn: true, id: account?.id ?? auth.userId ?? null, name: account?.name ?? '', userName: account?.userName ?? '', avatar: account?.avatar ?? null }
+      ? {
+          signedIn: true,
+          id: account?.id ?? auth.userId ?? null,
+          name: account?.name ?? '',
+          userName: account?.userName ?? '',
+          avatar: account?.avatar ?? null,
+          plan: account?.plan ?? null,
+          contextLimit: account?.contextLimit ?? null,
+        }
       : { signedIn: false },
     target,
     janitorWindowOpen: liveJanitorContents().length > 0,
@@ -109,7 +126,6 @@ function stateSnapshot() {
       syncEnabled: Boolean(settings.syncGenerationSettings),
       local: localGenerationSettings(settings),
       account: { ...effectiveAccount },
-      lastUsed: lastUsedGeneration ? { ...lastUsedGeneration } : null,
     },
   };
 }
@@ -122,17 +138,19 @@ function broadcastState() {
 
 function resetGenerationState() {
   effectiveAccount = { ...EMPTY_ACCOUNT_GENERATION };
-  lastUsedGeneration = null;
   effectiveRefreshAt = 0;
   effectiveRefreshInFlight = null;
 }
 
 function updateAccountGeneration(generation, source = 'janitorai', { forceBroadcast = false } = {}) {
   if (!generation || typeof generation !== 'object') return;
+  const plan = account?.plan ?? null;
+  const contextLength = account?.contextLimit ?? numberOrNull(generation.context_length ?? generation.contextLength);
   const next = {
     temperature: numberOrNull(generation.temperature),
     maxNewTokens: numberOrNull(generation.max_new_token ?? generation.maxNewTokens),
-    contextLength: numberOrNull(generation.context_length ?? generation.contextLength),
+    contextLength,
+    plan,
     source,
     checkedAt: Date.now(),
     error: null,
@@ -141,6 +159,7 @@ function updateAccountGeneration(generation, source = 'janitorai', { forceBroadc
     next.temperature !== effectiveAccount.temperature ||
     next.maxNewTokens !== effectiveAccount.maxNewTokens ||
     next.contextLength !== effectiveAccount.contextLength ||
+    next.plan !== effectiveAccount.plan ||
     next.source !== effectiveAccount.source ||
     next.error !== effectiveAccount.error;
   effectiveAccount = next;
@@ -154,16 +173,7 @@ function generationFromApiSettings(apiSettings) {
 
 function handleEffectiveGeneration(info) {
   if (!info || typeof info !== 'object') return;
-  lastUsedGeneration = {
-    temperature: numberOrNull(info.temperature),
-    maxNewTokens: numberOrNull(info.maxNewTokens),
-    contextLength: numberOrNull(info.contextLength),
-    at: Date.now(),
-    channel: info.channel ?? 'chat',
-    sources: info.sources ?? null,
-    requestOverrides: info.requestOverrides ?? null,
-  };
-  if (info.profile) updateAccountGeneration(info.profile, 'janitorai', { forceBroadcast: false });
+  if (info.profile) updateAccountGeneration(info.profile, 'janitorai');
   broadcastState();
 }
 
@@ -468,7 +478,7 @@ async function syncGenerationSettingsToJanitor({ temperature, maxTokens } = {}) 
     effective: {
       temperature: numberOrNull(effectiveGeneration.temperature),
       maxNewTokens: numberOrNull(effectiveGeneration.max_new_token),
-      contextLength: numberOrNull(effectiveGeneration.context_length),
+      contextLength: effectiveAccount.contextLength,
     },
     via,
   };
@@ -595,6 +605,14 @@ const HELPER_KEEP_SCRIPT = `(async () => {
   userStore = stores.userStore;
   chatStore = stores.chatStore;
   const generation = userStore?.config?.generation_settings ?? null;
+  const profile = userStore?.profile ?? null;
+  const entitlements = Array.isArray(profile?.entitlements) ? profile.entitlements : [];
+  const subscription = profile?.subscription ?? {};
+  const hasPlus =
+    entitlements.includes('premium_chat') ||
+    subscription?.active === true ||
+    subscription?.in_grace_period === true;
+  const contextLimit = hasPlus ? ${PLUS_CONTEXT_LIMIT} : ${FREE_CONTEXT_LIMIT};
   const chatInfo = chatStore?.chatInfo?.chat ?? null;
   return {
     ok: true,
@@ -605,7 +623,7 @@ const HELPER_KEEP_SCRIPT = `(async () => {
     generation: generation ? {
       temperature: typeof generation.temperature === 'number' ? generation.temperature : null,
       maxNewTokens: typeof generation.max_new_token === 'number' ? generation.max_new_token : null,
-      contextLength: typeof generation.context_length === 'number' ? generation.context_length : null,
+      contextLength: contextLimit,
     } : null,
   };
 })()`;
@@ -775,17 +793,21 @@ async function refreshAccount() {
     const raw = await client.getProfile();
     const profile = raw && typeof raw === 'object' && raw.id == null && raw.profile ? raw.profile : raw;
     if (!profile?.id) throw new Error('Profile response has no id');
+    const plan = deriveAccountPlan(profile);
     account = {
       id: profile.id,
       name: profile.name ?? '',
       userName: profile.user_name ?? '',
       avatar: profile.avatar ?? null,
+      plan: plan.id,
+      contextLimit: plan.contextLimit,
     };
     accountToken = current.accessToken;
     if (profile.config?.generation_settings) {
       updateAccountGeneration(profile.config.generation_settings, 'janitorai', { forceBroadcast: false });
     }
-    log('info', `Signed in to JanitorAI as ${account.name || account.userName || account.id}.`);
+    const handle = account.userName ? `@${account.userName}` : account.name || account.id;
+    log('info', `Signed in to JanitorAI as ${handle} (${plan.name} plan, ${plan.contextLimit}-token context).`);
     for (const contents of liveJanitorContents()) {
       await onJanitorNavigate(contents.getURL());
     }
@@ -852,6 +874,7 @@ function createJanitorWindow() {
     width: 1280,
     height: 900,
     title: 'JanitorAI',
+    icon: windowIcon(),
     autoHideMenuBar: true,
     webPreferences: {
       partition: PARTITION,
@@ -867,6 +890,7 @@ function createJanitorWindow() {
         action: 'allow',
         overrideBrowserWindowOptions: {
           autoHideMenuBar: true,
+          icon: windowIcon(),
           webPreferences: { partition: PARTITION, contextIsolation: true, nodeIntegration: false, sandbox: true },
         },
       };
@@ -911,6 +935,7 @@ function createControlWindow() {
     minWidth: 400,
     minHeight: 600,
     title: 'JaniTavern',
+    icon: windowIcon(),
     autoHideMenuBar: true,
     backgroundColor: '#f3ede2',
     webPreferences: {
@@ -919,6 +944,8 @@ function createControlWindow() {
       nodeIntegration: false,
     },
   });
+  controlWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  controlWindow.webContents.on('will-navigate', (event) => event.preventDefault());
   controlWindow.loadFile(path.join(__dirname, 'ui', 'index.html'));
   controlWindow.on('closed', () => {
     controlWindow = null;
@@ -1007,6 +1034,20 @@ function registerIpc() {
     clipboard.writeText(String(text ?? ''));
     return true;
   });
+  ipcMain.handle('app:open-external', async (_event, url) => {
+    if (typeof url !== 'string') return false;
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'github.com' || !parsed.pathname.startsWith('/MTOriginal')) {
+      return false;
+    }
+    await shell.openExternal(parsed.toString());
+    return true;
+  });
   ipcMain.handle('app:open-janitor', () => {
     createJanitorWindow();
     return true;
@@ -1044,6 +1085,7 @@ function registerIpc() {
 }
 
 app.whenReady().then(async () => {
+  if (process.platform === 'win32') app.setAppUserModelId(APP_ID);
   Menu.setApplicationMenu(null);
   settingsStore = new SettingsStore(path.join(app.getPath('userData'), 'settings.json'));
   janitorSession = session.fromPartition(PARTITION);

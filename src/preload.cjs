@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('janitavern', {
   getConsole: () => ipcRenderer.invoke('console:get'),
   clearConsole: () => ipcRenderer.invoke('console:clear'),
   copyText: (text) => ipcRenderer.invoke('clipboard:write', text),
+  openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
   openJanitor: () => ipcRenderer.invoke('app:open-janitor'),
   clearSession: () => ipcRenderer.invoke('app:clear-session'),
   updateSettings: (patch) => ipcRenderer.invoke('settings:update', patch),

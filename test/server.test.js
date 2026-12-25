@@ -587,7 +587,7 @@ test('runs a prompt helper through JanitorAI and records the kept result and eff
   const details = Object.fromEntries(consoleEntries[1].details.map((detail) => [detail.label, detail.value]));
   assert.equal(details['Effective temperature'], '0.6');
   assert.equal(details['Effective max tokens'], '250');
-  assert.equal(details['Context length'], '128000');
+  assert.equal(details['Context limit'], '128000');
   assert.equal(details.Persona, 'Kit');
   assert.equal(details.Keep, 'Clicked; result read from the JanitorAI composer');
   assert.deepEqual(effective, [
@@ -718,7 +718,7 @@ test('records prompts, replies, and effective generation info in the console', a
   const replyDetails = Object.fromEntries(entries[1].details.map((detail) => [detail.label, detail.value]));
   assert.equal(replyDetails['Effective temperature'], '0.4 (SillyTavern request)');
   assert.equal(replyDetails['Effective max tokens'], '128 (SillyTavern request)');
-  assert.equal(replyDetails['Context length'], '128000');
+  assert.equal(replyDetails['Context limit'], '128000');
   assert.equal(replyDetails['JanitorAI profile'], 'temperature 0.7, max tokens 400');
   assert.equal(replyDetails['JanitorAI chat'], 'chat-1');
   assert.equal(replyDetails.Persona, 'Kit');

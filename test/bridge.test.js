@@ -342,7 +342,7 @@ test('Bridge keeps the reply even when saving it to the chat fails, and applies 
   assert.equal(result.generation.temperature, 0.3);
   assert.equal(result.generation.maxNewTokens, 256);
   assert.equal(result.generation.sources.temperature, 'sillytavern-request');
-  assert.deepEqual(result.generation.profile, { temperature: 1, maxNewTokens: 0, contextLength: 50000 });
+  assert.deepEqual(result.generation.profile, { temperature: 1, maxNewTokens: 0, contextLength: 9001 });
   assert.deepEqual(body.personas, undefined);
   assert.ok(logs.some((l) => l.level === 'warn' && /Could not save the bot reply/.test(l.message)));
   assert.equal(saves, 2);
@@ -399,12 +399,12 @@ test('Bridge uses the live JanitorAI profile generation settings when SillyTaver
   assert.deepEqual(result.generation, {
     temperature: 0.55,
     maxNewTokens: 777,
-    contextLength: 128000,
-    profile: { temperature: 0.55, maxNewTokens: 777, contextLength: 128000 },
+    contextLength: 45005,
+    profile: { temperature: 0.55, maxNewTokens: 777, contextLength: 45005 },
     sources: {
       temperature: 'janitorai-profile',
       maxNewTokens: 'janitorai-profile',
-      contextLength: 'janitorai-profile',
+      contextLength: 'janitorai-plan',
     },
     requestOverrides: { temperature: null, maxNewTokens: null },
     liveProfileConfig: true,
@@ -450,12 +450,12 @@ test('Bridge layers synced SillyTavern values and request overrides over the liv
   assert.deepEqual(synced.generation, {
     temperature: 0.2,
     maxNewTokens: 350,
-    contextLength: 128000,
-    profile: { temperature: 0.55, maxNewTokens: 777, contextLength: 128000 },
+    contextLength: 9001,
+    profile: { temperature: 0.55, maxNewTokens: 777, contextLength: 9001 },
     sources: {
       temperature: 'sillytavern-sync',
       maxNewTokens: 'sillytavern-sync',
-      contextLength: 'janitorai-profile',
+      contextLength: 'janitorai-plan',
     },
     requestOverrides: { temperature: null, maxNewTokens: null },
     liveProfileConfig: true,
@@ -472,12 +472,12 @@ test('Bridge layers synced SillyTavern values and request overrides over the liv
   assert.deepEqual(overridden.generation, {
     temperature: 0.3,
     maxNewTokens: 120,
-    contextLength: 128000,
-    profile: { temperature: 0.55, maxNewTokens: 777, contextLength: 128000 },
+    contextLength: 9001,
+    profile: { temperature: 0.55, maxNewTokens: 777, contextLength: 9001 },
     sources: {
       temperature: 'sillytavern-request',
       maxNewTokens: 'sillytavern-request',
-      contextLength: 'janitorai-profile',
+      contextLength: 'janitorai-plan',
     },
     requestOverrides: { temperature: 0.3, maxNewTokens: 120 },
     liveProfileConfig: true,

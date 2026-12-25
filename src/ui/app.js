@@ -15,9 +15,6 @@ const els = {
   localGenerationMarker: document.getElementById('local-generation-marker'),
   localGenerationTitle: document.getElementById('local-generation-title'),
   localGenerationDetail: document.getElementById('local-generation-detail'),
-  lastGenerationMarker: document.getElementById('last-generation-marker'),
-  lastGenerationTitle: document.getElementById('last-generation-title'),
-  lastGenerationDetail: document.getElementById('last-generation-detail'),
   endpointUrl: document.getElementById('endpoint-url'),
   lanField: document.getElementById('lan-field'),
   lanUrls: document.getElementById('lan-urls'),
@@ -39,6 +36,7 @@ const els = {
   clearConsole: document.getElementById('clear-console'),
   log: document.getElementById('log'),
   emptyLog: document.getElementById('empty-log'),
+  creditLink: document.getElementById('credit-link'),
 };
 
 let formLoaded = false;
@@ -61,18 +59,6 @@ const KIND_LABELS = {
   notice: 'Notice',
 };
 
-const SOURCE_LABELS = {
-  'janitorai-profile': 'JanitorAI profile',
-  'janitorai-page': 'open JanitorAI page',
-  'sillytavern-sync': 'SillyTavern sync',
-  'sillytavern-request': 'SillyTavern request',
-  defaults: 'JaniTavern default',
-};
-
-function sourceLabel(source) {
-  return SOURCE_LABELS[source] ?? 'unknown';
-}
-
 function formatNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : 'not set';
 }
@@ -85,14 +71,13 @@ function setMarker(el, tone) {
 function renderAccount(state) {
   const { account } = state;
   if (account.signedIn) {
-    const display = account.name || account.userName || 'JanitorAI user';
+    const display = account.userName ? `@${account.userName}` : account.name || account.id || 'JanitorAI user';
     setMarker(els.accountMarker, 'ok');
     els.accountStatus.textContent = `Signed in as ${display}`;
-    els.accountDetail.textContent = account.userName && account.userName !== display
-      ? `JanitorAI handle @${account.userName}`
-      : state.janitorWindowOpen
-        ? 'Your JanitorAI session is active.'
-        : 'The JanitorAI window is closed. Reopen it to change the active chat.';
+    const plan = account.plan === 'janitor+' ? ' janitor+ plan.' : account.plan === 'free' ? ' Free plan.' : '';
+    els.accountDetail.textContent = state.janitorWindowOpen
+      ? `Your JanitorAI session is active.${plan}`
+      : `The JanitorAI window is closed.${plan} Reopen it to change the active chat.`;
     return;
   }
   setMarker(els.accountMarker, state.janitorWindowOpen ? 'warn' : null);
@@ -142,7 +127,15 @@ function renderGeneration(state) {
     els.accountGenerationTitle.textContent = `JanitorAI account: temperature ${formatNumber(account.temperature)}, max tokens ${formatNumber(account.maxNewTokens)}`;
     const readAt = account.checkedAt ? ` at ${formatTime(account.checkedAt)}` : '';
     const tail = account.error ? ` Last refresh failed: ${account.error}` : '';
-    els.accountGenerationDetail.textContent = `Context length ${formatNumber(account.contextLength)}. Read from your JanitorAI profile${readAt}.${tail}`;
+    const plan = account.plan ?? state.account.plan;
+    const planLabel =
+      plan === 'janitor+'
+        ? 'janitor+, 5x Free plan'
+        : plan === 'free'
+          ? 'Free plan'
+          : null;
+    const context = `Context limit ${formatNumber(account.contextLength)} tokens${planLabel ? ` (${planLabel})` : ''}.`;
+    els.accountGenerationDetail.textContent = `${context} Read from your JanitorAI profile and plan${readAt}.${tail}`;
   }
 
   if (generation.syncEnabled) {
@@ -154,23 +147,6 @@ function renderGeneration(state) {
     els.localGenerationTitle.textContent = 'SillyTavern sync: off';
     els.localGenerationDetail.textContent = 'Temperature and max token overrides from SillyTavern requests are off. Change values in Extensions -> JaniTavern Extra to turn sync on.';
   }
-
-  const lastUsed = generation.lastUsed;
-  if (!lastUsed) {
-    setMarker(els.lastGenerationMarker, null);
-    els.lastGenerationTitle.textContent = 'Last generation';
-    els.lastGenerationDetail.textContent = 'Nothing has been generated yet.';
-    return;
-  }
-  setMarker(els.lastGenerationMarker, 'ok');
-  els.lastGenerationTitle.textContent = `Last generation: temperature ${formatNumber(lastUsed.temperature)}, max tokens ${formatNumber(lastUsed.maxNewTokens)}`;
-  const channel = lastUsed.channel === 'helper' ? 'JanitorAI page helper' : 'SillyTavern chat';
-  const sources = lastUsed.sources ?? {};
-  els.lastGenerationDetail.textContent = [
-    `${channel} at ${formatTime(lastUsed.at)}.`,
-    `Temperature came from ${sourceLabel(sources.temperature)}; max tokens came from ${sourceLabel(sources.maxNewTokens)}.`,
-    typeof lastUsed.contextLength === 'number' ? `Context length ${lastUsed.contextLength}.` : '',
-  ].filter(Boolean).join(' ');
 }
 
 function renderLanUrls(server) {
@@ -243,6 +219,7 @@ function formatTime(at) {
 }
 
 function appendLog(line) {
+  if (line.level === 'debug') return;
   const wasNearBottom = els.log.scrollHeight - els.log.scrollTop - els.log.clientHeight < 32;
   const item = document.createElement('li');
   const time = document.createElement('time');
@@ -519,6 +496,15 @@ els.clearConsole.addEventListener('click', async () => {
 });
 
 els.endpointUrl.addEventListener('focus', () => els.endpointUrl.select());
+
+els.creditLink.addEventListener('click', async (event) => {
+  event.preventDefault();
+  try {
+    await api.openExternal(els.creditLink.href);
+  } catch {
+    // The link is a courtesy; nothing in the panel depends on opening it.
+  }
+});
 
 api.onState(render);
 api.onLog(appendLog);
