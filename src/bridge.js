@@ -28,10 +28,11 @@ function ascending(messages) {
  * create chat -> load it -> save the prompt as a user message -> generateAlpha -> save reply.
  */
 export class Bridge {
-  constructor({ client, getTarget, getConfig, onLog }) {
+  constructor({ client, getTarget, getConfig, resolvePersona, onLog }) {
     this.client = client;
     this.getTarget = getTarget;
     this.getConfig = getConfig;
+    this.resolvePersona = resolvePersona;
     this.onLog = onLog ?? (() => {});
   }
 
@@ -58,12 +59,14 @@ export class Bridge {
 
     const profile = normalizeProfile(await this.client.getProfile());
     const personas = await this.client.getPersonas();
-    const activePersonaForTarget = target.personaId
-      ? personas.find((p) => p.id === target.personaId)
-      : undefined;
+    // The persona picker only changes local page state, so read it from the open chat page.
+    const livePersona = await this.resolvePersona?.(target);
+    const selectedPersonaId = livePersona?.resolved ? livePersona.personaId : target.personaId ?? null;
+    const personaIdForNewChat =
+      selectedPersonaId && selectedPersonaId !== 'profile' ? selectedPersonaId : undefined;
 
     const created = await this.client.createChat(target.characterId, {
-      personaId: activePersonaForTarget?.id,
+      personaId: personaIdForNewChat,
     });
     const chatId = created?.id ?? created?.chat?.id;
     if (chatId == null) {

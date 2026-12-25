@@ -219,6 +219,74 @@ test('Bridge creates a fresh chat, saves the prompt, generates, and saves the re
   });
 });
 
+test('Bridge reads the selected persona again for every request', async () => {
+  const { client, calls } = fakeClient({
+    async getPersonas() {
+      calls.push({ name: 'getPersonas' });
+      return [
+        { id: 'persona-1', name: 'Kit' },
+        { id: 'persona-2', name: 'Nino' },
+      ];
+    },
+    async getChat(chatId) {
+      calls.push({ name: 'getChat', chatId });
+      const personaId = calls.filter((c) => c.name === 'getChat').length === 1 ? 'persona-2' : null;
+      return {
+        chat: { id: chatId, character_id: 'char-1', user_id: 'user-1', summary: '', persona_id: personaId },
+        character: { id: 'char-1', name: 'Bob' },
+        chatMessages: [],
+      };
+    },
+  });
+  const reported = [
+    { resolved: true, personaId: 'persona-2' },
+    { resolved: true, personaId: null },
+  ];
+  const seen = [];
+  let create = 0;
+  const originalCreate = client.createChat;
+  client.createChat = async (characterId, opts) => {
+    create += 1;
+    return originalCreate(characterId, opts);
+  };
+  const bridge = new Bridge({
+    client,
+    getTarget: () => ({ chatId: 'old-chat', characterId: 'char-1', characterName: 'Bob', personaId: 'persona-1' }),
+    getConfig: () => ({ janitorConfig: {} }),
+    resolvePersona: async (target) => {
+      seen.push(target.personaId);
+      return reported.shift();
+    },
+  });
+
+  await bridge.generate({ prompt: 'first' });
+  await bridge.generate({ prompt: 'second' });
+
+  assert.deepEqual(seen, ['persona-1', 'persona-1']);
+  const creates = calls.filter((c) => c.name === 'createChat');
+  assert.equal(creates.length, 2);
+  assert.deepEqual(creates[0].opts, { personaId: 'persona-2' });
+  assert.deepEqual(creates[1].opts, { personaId: undefined });
+
+  const saved = calls.filter((c) => c.name === 'saveMessage' && !c.message.is_bot);
+  assert.equal(saved[0].message.metadata.persona_id, 'persona-2');
+  assert.equal(saved[0].message.metadata.persona_name, 'Nino');
+  assert.equal(saved[1].message.metadata.persona_id, null);
+  assert.equal(create, 2);
+});
+
+test('Bridge falls back to the detected persona when the page cannot be read', async () => {
+  const { client, calls } = fakeClient();
+  const bridge = new Bridge({
+    client,
+    getTarget: () => ({ chatId: 'old-chat', characterId: 'char-1', personaId: 'persona-1' }),
+    getConfig: () => ({ janitorConfig: {} }),
+    resolvePersona: async () => ({ resolved: false, personaId: 'persona-1' }),
+  });
+  await bridge.generate({ prompt: 'hi' });
+  assert.deepEqual(calls.find((c) => c.name === 'createChat').opts, { personaId: 'persona-1' });
+});
+
 test('Bridge rejects empty prompts and missing targets before making JanitorAI calls', async () => {
   const { client, calls } = fakeClient();
   let target = null;

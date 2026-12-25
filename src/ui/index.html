@@ -51,6 +51,12 @@
           <input id="endpoint-url" type="text" readonly value="http://127.0.0.1:7777/v1" />
         </div>
 
+        <div class="field" id="lan-field" hidden>
+          <span class="field-label" id="lan-label">Base URL from another device</span>
+          <div class="url-list" id="lan-urls" role="group" aria-labelledby="lan-label"></div>
+          <p class="hint" id="lan-hint"></p>
+        </div>
+
         <div class="row-inline">
           <span class="marker" id="server-marker" aria-hidden="true"></span>
           <p class="row-detail" id="server-status">Starting local server.</p>
@@ -68,6 +74,12 @@
             <input id="api-key" name="apiKey" type="text" autocomplete="off" spellcheck="false" placeholder="Leave empty to accept any key" />
             <p class="hint">When set, requests must send it as a Bearer token or x-api-key header.</p>
           </div>
+
+          <div class="check">
+            <input id="allow-lan" name="allowLan" type="checkbox" aria-describedby="allow-lan-hint" />
+            <label for="allow-lan">Allow connections from other devices on my local network</label>
+          </div>
+          <p class="hint check-hint" id="allow-lan-hint">Lets SillyTavern on your phone reach this endpoint. Set an API key if other people use your network.</p>
 
           <div class="check">
             <input id="sync-settings" name="syncGenerationSettings" type="checkbox" />

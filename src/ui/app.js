@@ -10,11 +10,15 @@ const els = {
   openJanitor: document.getElementById('open-janitor'),
   clearSession: document.getElementById('clear-session'),
   endpointUrl: document.getElementById('endpoint-url'),
+  lanField: document.getElementById('lan-field'),
+  lanUrls: document.getElementById('lan-urls'),
+  lanHint: document.getElementById('lan-hint'),
   serverMarker: document.getElementById('server-marker'),
   serverStatus: document.getElementById('server-status'),
   form: document.getElementById('settings-form'),
   port: document.getElementById('port'),
   apiKey: document.getElementById('api-key'),
+  allowLan: document.getElementById('allow-lan'),
   syncSettings: document.getElementById('sync-settings'),
   saveSettings: document.getElementById('save-settings'),
   settingsError: document.getElementById('settings-error'),
@@ -75,10 +79,41 @@ function renderTarget(state) {
   els.targetDetail.textContent = `Each SillyTavern prompt starts a new chat with ${bot}.`;
 }
 
+function renderLanUrls(server) {
+  els.lanField.hidden = !server.allowLan;
+  if (!server.allowLan) return;
+  els.lanUrls.replaceChildren();
+  const urls = server.lanUrls ?? [];
+  if (urls.length === 0) {
+    els.lanHint.textContent = 'No network address was found. Connect this computer to Wi-Fi or Ethernet, then save again.';
+    return;
+  }
+  for (const [index, url] of urls.entries()) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.readOnly = true;
+    input.value = url;
+    input.setAttribute('aria-label', urls.length > 1 ? `Network URL ${index + 1} of ${urls.length}` : 'Network URL');
+    input.addEventListener('focus', () => input.select());
+    els.lanUrls.append(input);
+  }
+  els.lanHint.textContent = urls.length > 1
+    ? 'Use whichever URL your phone can reach. If none connect, allow JaniTavern through the computer\'s firewall for private networks.'
+    : 'Use this URL on your phone. If it cannot connect, allow JaniTavern through the computer\'s firewall for private networks.';
+}
+
 function renderServer(state) {
-  const { server } = state;
+  const { server, settings } = state;
   els.endpointUrl.value = server.url;
+  renderLanUrls(server);
   if (server.running) {
+    if (server.allowLan) {
+      setMarker(els.serverMarker, settings.apiKey ? 'ok' : 'warn');
+      els.serverStatus.textContent = settings.apiKey
+        ? `Listening on port ${server.port} for this network. Requests need the API key.`
+        : `Listening on port ${server.port} for this network. No API key is set, so any device on your network can use it.`;
+      return;
+    }
     setMarker(els.serverMarker, 'ok');
     els.serverStatus.textContent = `Listening on ${server.host}:${server.port}. Ready for SillyTavern.`;
     return;
@@ -93,6 +128,7 @@ function renderSettings(state) {
   if (!formLoaded || !formDirty) {
     els.port.value = String(state.settings.port);
     els.apiKey.value = state.settings.apiKey;
+    els.allowLan.checked = Boolean(state.settings.allowLan);
     els.syncSettings.checked = Boolean(state.settings.syncGenerationSettings);
     formLoaded = true;
     if (!formDirty) els.port.removeAttribute('aria-invalid');
@@ -185,6 +221,7 @@ els.form.addEventListener('submit', async (event) => {
   const patch = {
     port,
     apiKey: els.apiKey.value.trim(),
+    allowLan: els.allowLan.checked,
     syncGenerationSettings: els.syncSettings.checked,
   };
   saving = true;

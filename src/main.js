@@ -7,6 +7,7 @@ import { Bridge } from './bridge.js';
 import { createOpenAiServer } from './server/openai.js';
 import { ORIGIN, SUPABASE_ANON_KEY, SUPABASE_STORAGE_KEY, SUPABASE_URL } from './janitor/constants.js';
 import { sessionFromCookies, sessionFromJson } from './janitor/session.js';
+import { lanUrls } from './network.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PARTITION = 'persist:janitorai';
@@ -54,13 +55,16 @@ function stateSnapshot() {
     server: {
       running: serverInfo.running,
       error: serverInfo.error,
-      host: '127.0.0.1',
+      host: settings.allowLan ? '0.0.0.0' : '127.0.0.1',
       port: settings.port,
       url: `http://127.0.0.1:${settings.port}/v1`,
+      allowLan: Boolean(settings.allowLan),
+      lanUrls: settings.allowLan ? lanUrls(settings.port) : [],
     },
     settings: {
       port: settings.port,
       apiKey: settings.apiKey,
+      allowLan: Boolean(settings.allowLan),
       syncGenerationSettings: Boolean(settings.syncGenerationSettings),
     },
   };
@@ -92,6 +96,50 @@ const READ_LOCAL_TOKEN_SCRIPT = `(() => {
     return { ok: false };
   }
 })()`;
+
+const READ_ACTIVE_PERSONA_SCRIPT = `(() => {
+  try {
+    const anchor =
+      document.querySelector('button[aria-label$="Commands"]') ||
+      document.querySelector('[data-chat-composer]');
+    if (!anchor) return { ok: false };
+    const fiberKey = Object.keys(anchor).find((key) => key.startsWith('__reactFiber$'));
+    if (!fiberKey) return { ok: false };
+    let fiber = anchor[fiberKey];
+    for (let depth = 0; fiber && depth < 30; depth += 1, fiber = fiber.return) {
+      const store = fiber.memoizedProps?.chatStore;
+      if (!store) continue;
+      const chatId = store.chatInfo?.chat?.id;
+      if (chatId == null) return { ok: false };
+      return { ok: true, chatId: String(chatId), personaId: store.composerPersonaId ?? null };
+    }
+    return { ok: false };
+  } catch {
+    return { ok: false };
+  }
+})()`;
+
+async function resolvePagePersona(pageTarget) {
+  for (const contents of liveJanitorContents()) {
+    let url;
+    try {
+      url = new URL(contents.getURL());
+    } catch {
+      continue;
+    }
+    if (!url.origin.startsWith(ORIGIN)) continue;
+    const match = url.pathname.match(/^\/chats\/([^/]+)\/?$/);
+    if (!match || decodeURIComponent(match[1]) !== String(pageTarget.chatId)) continue;
+    const result = await contents.executeJavaScript(READ_ACTIVE_PERSONA_SCRIPT, false).catch(() => null);
+    if (!result?.ok || result.chatId !== String(pageTarget.chatId)) continue;
+    const personaId = result.personaId ?? null;
+    if (target?.chatId === pageTarget.chatId && target.personaId !== personaId) {
+      target = { ...target, personaId };
+    }
+    return { resolved: true, personaId };
+  }
+  return { resolved: false, personaId: pageTarget.personaId ?? null };
+}
 
 async function readBrowserSession() {
   try {
@@ -338,13 +386,14 @@ function createControlWindow() {
 
 async function startServer() {
   await stopServer();
-  const { port } = settingsStore.get();
+  const { port, allowLan } = settingsStore.get();
+  const host = allowLan ? '0.0.0.0' : '127.0.0.1';
   const candidate = createOpenAiServer({ bridge, getSettings: () => settingsStore.get(), onLog: log });
   try {
     await new Promise((resolve, reject) => {
       const onError = (err) => reject(err);
       candidate.once('error', onError);
-      candidate.listen(port, '127.0.0.1', () => {
+      candidate.listen(port, host, () => {
         candidate.off('error', onError);
         resolve();
       });
@@ -352,7 +401,12 @@ async function startServer() {
     candidate.on('error', (err) => log('error', `Local server error: ${err.message}`));
     server = candidate;
     serverInfo = { running: true, error: null };
-    log('info', `OpenAI-compatible endpoint ready at http://127.0.0.1:${port}/v1`);
+    log(
+      'info',
+      allowLan
+        ? `OpenAI-compatible endpoint ready on port ${port}, reachable from your local network.`
+        : `OpenAI-compatible endpoint ready at http://127.0.0.1:${port}/v1`,
+    );
   } catch (err) {
     serverInfo = {
       running: false,
@@ -378,6 +432,7 @@ function sanitizeSettingsPatch(patch) {
   if (!patch || typeof patch !== 'object') return out;
   if (typeof patch.apiKey === 'string') out.apiKey = patch.apiKey.trim();
   if (Number.isInteger(patch.port) && patch.port >= 1024 && patch.port <= 65535) out.port = patch.port;
+  if (typeof patch.allowLan === 'boolean') out.allowLan = patch.allowLan;
   if (typeof patch.syncGenerationSettings === 'boolean') out.syncGenerationSettings = patch.syncGenerationSettings;
   return out;
 }
@@ -411,7 +466,7 @@ function registerIpc() {
   ipcMain.handle('settings:update', async (_event, patch) => {
     const before = settingsStore.get();
     const next = settingsStore.update(sanitizeSettingsPatch(patch));
-    if (next.port !== before.port) {
+    if (next.port !== before.port || next.allowLan !== before.allowLan) {
       await startServer();
     } else {
       broadcastState();
@@ -434,6 +489,7 @@ app.whenReady().then(async () => {
     client,
     getTarget: () => target,
     getConfig: () => settingsStore.get(),
+    resolvePersona: resolvePagePersona,
     onLog: log,
   });
   registerIpc();

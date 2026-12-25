@@ -198,7 +198,8 @@ input:focus-visible {
   margin-bottom: 14px;
 }
 
-.field label {
+.field label,
+.field-label {
   display: block;
   font-weight: 600;
   margin-bottom: 4px;
@@ -232,11 +233,19 @@ input:focus-visible {
   font-size: 12.5px;
 }
 
+.url-list input + input {
+  margin-top: 6px;
+}
+
 .check {
   display: flex;
   gap: 8px;
   align-items: flex-start;
   margin: 4px 0 6px;
+}
+
+.check-hint {
+  margin: -2px 0 12px 24px;
 }
 
 .check input {

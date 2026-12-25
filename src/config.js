@@ -5,6 +5,7 @@ import { JANITOR_DEFAULT_CONFIG } from './janitor/constants.js';
 export const DEFAULT_SETTINGS = {
   apiKey: '',
   port: 7777,
+  allowLan: false,
   syncGenerationSettings: false,
   janitorConfig: JANITOR_DEFAULT_CONFIG,
 };
