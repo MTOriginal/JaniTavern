@@ -288,6 +288,77 @@ test('passes temperature and max tokens only when sync is enabled', async () => 
   });
 });
 
+test('updates generation settings from the local control endpoint and applies them to requests', async () => {
+  let settings = {
+    apiKey: '',
+    syncGenerationSettings: false,
+    janitorConfig: { generation_settings: { temperature: 1, max_new_token: 0 } },
+  };
+  const seen = [];
+  const server = createOpenAiServer({
+    bridge: {
+      generate: async (args) => {
+        seen.push(args);
+        return { content: 'ok', finishReason: 'stop' };
+      },
+    },
+    getSettings: () => settings,
+    updateSettings: (patch) => {
+      settings = {
+        ...settings,
+        ...patch,
+        janitorConfig: {
+          ...settings.janitorConfig,
+          generation_settings: {
+            ...settings.janitorConfig.generation_settings,
+            ...(patch.janitorConfig?.generation_settings ?? {}),
+          },
+        },
+      };
+      return settings;
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    let res = await fetch(`${base}/jani/generation-settings`);
+    assert.deepEqual(await res.json(), { ok: true, syncGenerationSettings: false, temperature: 1, maxNewTokens: 0 });
+
+    res = await fetch(`${base}/jani/generation-settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ temperature: 0.35, maxTokens: 512 }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, syncGenerationSettings: true, temperature: 0.35, maxNewTokens: 512 });
+
+    await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(userRequest({ temperature: 0.35, max_tokens: 512 })),
+    });
+    assert.deepEqual(seen[0].overrides, { temperature: 0.35, maxNewTokens: 512 });
+
+    res = await fetch(`${base}/jani/generation-settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 400);
+
+    res = await fetch(`${base}/jani/generation-settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'https://example.com' },
+      body: JSON.stringify({ temperature: 0.5 }),
+    });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error.code, 'LOCAL_ONLY');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('serializes concurrent prompts', async () => {
   let active = 0;
   let maxActive = 0;

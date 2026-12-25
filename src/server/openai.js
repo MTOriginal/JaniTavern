@@ -114,7 +114,33 @@ function errorStatus(err) {
   return 502;
 }
 
-export function createOpenAiServer({ bridge, getSettings, queue = new SerialQueue(), onLog = () => {} }) {
+function isLoopbackRemote(req) {
+  const address = req.socket.remoteAddress ?? '';
+  return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
+}
+
+function hasLocalOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const hostname = new URL(origin).hostname;
+    return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+function generationSettingsPayload(settings) {
+  const generation = settings.janitorConfig?.generation_settings ?? {};
+  return {
+    ok: true,
+    syncGenerationSettings: Boolean(settings.syncGenerationSettings),
+    temperature: typeof generation.temperature === 'number' ? generation.temperature : null,
+    maxNewTokens: typeof generation.max_new_token === 'number' ? generation.max_new_token : null,
+  };
+}
+
+export function createOpenAiServer({ bridge, getSettings, updateSettings = null, queue = new SerialQueue(), onLog = () => {} }) {
   const server = http.createServer(async (req, res) => {
     res.setHeader('access-control-allow-origin', '*');
     res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
@@ -130,6 +156,54 @@ export function createOpenAiServer({ bridge, getSettings, queue = new SerialQueu
     try {
       if (req.method === 'GET' && url.pathname === '/health') {
         sendJson(res, 200, { ok: true, model: MODEL_ID, queued: queue.pending });
+        return;
+      }
+
+      if (url.pathname === '/jani/generation-settings') {
+        const current = getSettings();
+        const local = isLoopbackRemote(req) && hasLocalOrigin(req);
+        if (!local && !(current.apiKey && isAuthorized(req, current.apiKey))) {
+          sendApiError(res, 403, 'Generation settings can only be changed from SillyTavern on this computer.', { code: 'LOCAL_ONLY' });
+          return;
+        }
+        if (req.method === 'GET') {
+          sendJson(res, 200, generationSettingsPayload(current));
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/generation-settings.`, { code: 'method_not_allowed' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const temperature = typeof body.temperature === 'number' && Number.isFinite(body.temperature) ? body.temperature : undefined;
+        const maxTokens = typeof body.maxTokens === 'number' && Number.isInteger(body.maxTokens) ? body.maxTokens : undefined;
+        if (temperature === undefined && maxTokens === undefined) {
+          sendApiError(res, 400, 'Provide a numeric temperature or a whole-number maxTokens.', { code: 'INVALID_SETTINGS' });
+          return;
+        }
+        if (temperature !== undefined && (temperature < 0 || temperature > 2)) {
+          sendApiError(res, 400, 'temperature must be between 0 and 2.', { code: 'INVALID_SETTINGS' });
+          return;
+        }
+        if (maxTokens !== undefined && (maxTokens < 1 || maxTokens > 200000)) {
+          sendApiError(res, 400, 'maxTokens must be between 1 and 200000.', { code: 'INVALID_SETTINGS' });
+          return;
+        }
+        if (typeof updateSettings !== 'function') {
+          sendApiError(res, 503, 'Settings updates are not available.', { code: 'SETTINGS_UNAVAILABLE' });
+          return;
+        }
+        const next = updateSettings({
+          syncGenerationSettings: true,
+          janitorConfig: {
+            generation_settings: {
+              ...(temperature !== undefined ? { temperature } : {}),
+              ...(maxTokens !== undefined ? { max_new_token: maxTokens } : {}),
+            },
+          },
+        });
+        onLog('info', `Generation settings updated from SillyTavern (temperature=${temperature ?? 'unchanged'}, max_tokens=${maxTokens ?? 'unchanged'}).`);
+        sendJson(res, 200, generationSettingsPayload(next));
         return;
       }
 

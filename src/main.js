@@ -388,7 +388,16 @@ async function startServer() {
   await stopServer();
   const { port, allowLan } = settingsStore.get();
   const host = allowLan ? '0.0.0.0' : '127.0.0.1';
-  const candidate = createOpenAiServer({ bridge, getSettings: () => settingsStore.get(), onLog: log });
+  const candidate = createOpenAiServer({
+    bridge,
+    getSettings: () => settingsStore.get(),
+    updateSettings: (patch) => {
+      const next = settingsStore.update(patch);
+      broadcastState();
+      return next;
+    },
+    onLog: log,
+  });
   try {
     await new Promise((resolve, reject) => {
       const onError = (err) => reject(err);

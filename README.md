@@ -29,6 +29,10 @@ The JanitorAI window opens with the app. In it:
 
 Optionally set an API key in the control panel and toggle whether SillyTavern's
 temperature and max tokens should be applied to JanitorAI generations, then save.
+The **JaniTavern Extra** SillyTavern extension can also enable this sync and change
+temperature / max tokens from its own settings through the local-only
+`/jani/generation-settings` endpoint, so the desktop control panel does not need
+to be edited by hand.
 
 In SillyTavern: **Chat Completion -> Custom (OpenAI-compatible)**, Base URL
 `http://127.0.0.1:7777/v1`, model `janitorai`, API key only if one was set in
@@ -63,7 +67,7 @@ network you do not fully trust, and turn it off when you are done.
 ## Layout
 
 - `src/main.js`, `src/preload.cjs`, `src/ui/` - Electron shell, JanitorAI browser window, status and settings panel
-- `src/server/openai.js` - local OpenAI-compatible server (`/v1/models`, `/v1/chat/completions`, `/health`)
+- `src/server/openai.js` - local OpenAI-compatible server (`/v1/models`, `/v1/chat/completions`, `/health`, and the local-only `/jani/generation-settings` settings endpoint)
 - `src/janitor/` - JanitorAI endpoint constants, auth-aware REST/SSE client, request body builder
 - `src/bridge.js` - one-prompt-to-one-fresh-chat orchestration
 - `src/network.js` - local IPv4 address discovery for LAN Base URLs
