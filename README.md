@@ -42,7 +42,7 @@ npm start
 
 1. The JanitorAI window opens together with the JaniTavern control panel.
 2. In the JanitorAI window, complete the Cloudflare check and sign in to your account if needed.
-3. Open any character chat. JaniTavern uses that chat's bot as the active target. Each SillyTavern prompt still goes to a **brand-new** chat with that bot, not to the chat shown in the window.
+3. Open any character chat. JaniTavern uses that chat's bot as the active target. Each SillyTavern prompt starts a **brand-new** chat with that bot, and the JanitorAI window switches to that new chat after the reply is saved.
 4. Leave the JanitorAI window open. If you close it, click **Open JanitorAI** in the control panel to reopen it.
 
 In SillyTavern:
@@ -61,7 +61,8 @@ In SillyTavern:
 2. JaniTavern reads the Supabase session from its embedded JanitorAI window's cookie jar or page storage, loads your profile and personas, and reads the persona selected in the open JanitorAI chat page.
 3. It creates a new chat for the active character with the selected persona, saves the prompt as a user message, and submits JanitorAI's `/generateAlpha` request using the same body shape as the JanitorAI web app.
 4. Streamed reply text (and reasoning, when present) is forwarded as it arrives and returned as a standard OpenAI streamed or non-streamed completion. The bot reply is saved to the fresh chat on a best-effort basis.
-5. Requests are serialized: one prompt or page helper runs at a time.
+5. After the reply is saved, the JanitorAI window navigates to the new chat so the latest exchange is on screen and available to the prompt helpers.
+6. Requests are serialized: one prompt or page helper runs at a time.
 
 The persona picker in JanitorAI changes page state, so JaniTavern reads it again for every request instead of trusting the persona saved on the chat. To use a different bot or persona, switch it in the open JanitorAI window.
 
@@ -94,7 +95,7 @@ JaniTavern Extra adds **Enhance my draft** and **Write something for me** button
 3. Waits for the review state, clicks **Keep**, and reads the kept text from the composer.
 4. Returns the kept text to SillyTavern, which places it in the message box only if the box did not change while the helper was running.
 
-Helpers use JanitorAI's own persona and chat context, do not call SillyTavern's prompt generator, and do not add messages to the SillyTavern chat. If a helper times out or fails, JaniTavern discards the helper result when possible and restores the original JanitorAI composer text. The JanitorAI window must be open on a signed-in character chat.
+Helpers use JanitorAI's own persona and chat context, do not call SillyTavern's prompt generator, and do not add messages to the SillyTavern chat. Because JaniTavern switches the JanitorAI window to each new chat after the reply is saved, **Write something for me** sees the latest response there instead of only the bot's opening message. If a helper times out or fails, JaniTavern discards the helper result when possible and restores the original JanitorAI composer text. The JanitorAI window must be open on a signed-in character chat.
 
 ## Control panel
 
@@ -136,9 +137,9 @@ Outputs are written to `dist/`:
 
 | Command | Output |
 | --- | --- |
-| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.1.exe` |
-| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.1.exe` |
-| `npm run dist:zip` | `dist/JaniTavern-0.1.1-win-x64.zip` |
+| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.101.exe` |
+| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.101.exe` |
+| `npm run dist:zip` | `dist/JaniTavern-0.1.101-win-x64.zip` |
 
 The version in file names follows `package.json`. The app icon is `src/ui/icon.ico` (Windows/builder/installer) and `src/ui/icon.png` (window and UI favicon).
 

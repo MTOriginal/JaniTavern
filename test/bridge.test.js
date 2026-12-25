@@ -169,11 +169,16 @@ function fakeClient(overrides = {}) {
 test('Bridge creates a fresh chat, saves the prompt, generates, and saves the reply', async () => {
   const { client, calls } = fakeClient();
   const logs = [];
+  const notifications = [];
   const bridge = new Bridge({
     client,
     getTarget: () => ({ chatId: 'old-chat', characterId: 'char-1', characterName: 'Bob', personaId: 'persona-1' }),
     getConfig: () => ({ janitorConfig: { api: 'janitor', generation_settings: { temperature: 1, max_new_token: 0 } } }),
     onLog: (level, message) => logs.push(`${level}: ${message}`),
+    onReplySaved: (info) => notifications.push({
+      info,
+      callsAtNotification: calls.map((call) => call.name),
+    }),
   });
 
   const deltas = [];
@@ -223,6 +228,17 @@ test('Bridge creates a fresh chat, saves the prompt, generates, and saves the re
     jllm_model_version: 'v2',
     jllm_model_request_id: 'req_abc123',
   });
+
+  assert.equal(notifications.length, 1);
+  assert.deepEqual(notifications[0].info, {
+    chatId: 'new-chat',
+    characterId: 'char-1',
+    characterName: 'Bob',
+    personaId: 'persona-1',
+    messageCount: 3,
+  });
+  assert.equal(notifications[0].callsAtNotification.at(-1), 'saveMessage');
+  assert.equal(calls.at(-1).message.is_bot, true);
 });
 
 test('Bridge reads the selected persona again for every request', async () => {
@@ -327,11 +343,15 @@ test('Bridge keeps the reply even when saving it to the chat fails, and applies 
     return { ...view, chat: { ...view.chat, persona_id: 'profile' } };
   };
   const logs = [];
+  let notifications = 0;
   const bridge = new Bridge({
     client,
     getTarget: () => ({ chatId: 'old', characterId: 'char-1', personaId: null }),
     getConfig: () => ({ janitorConfig: { api: 'janitor', generation_settings: { temperature: 1, max_new_token: 0 } } }),
     onLog: (level, message) => logs.push({ level, message }),
+    onReplySaved: () => {
+      notifications += 1;
+    },
   });
 
   const result = await bridge.generate({ prompt: 'hi', overrides: { temperature: 0.3, maxNewTokens: 256 } });
@@ -346,6 +366,26 @@ test('Bridge keeps the reply even when saving it to the chat fails, and applies 
   assert.deepEqual(body.personas, undefined);
   assert.ok(logs.some((l) => l.level === 'warn' && /Could not save the bot reply/.test(l.message)));
   assert.equal(saves, 2);
+  assert.equal(notifications, 0);
+});
+
+test('Bridge keeps the reply when switching the JanitorAI page fails', async () => {
+  const { client } = fakeClient();
+  const logs = [];
+  const bridge = new Bridge({
+    client,
+    getTarget: () => ({ chatId: 'old', characterId: 'char-1', personaId: 'persona-1' }),
+    getConfig: () => ({ janitorConfig: { api: 'janitor', generation_settings: { temperature: 1, max_new_token: 0 } } }),
+    onLog: (level, message) => logs.push({ level, message }),
+    onReplySaved: () => {
+      throw new Error('page is gone');
+    },
+  });
+
+  const result = await bridge.generate({ prompt: 'hi' });
+  assert.equal(result.content, 'Hello there.');
+  assert.equal(result.chatId, 'new-chat');
+  assert.ok(logs.some((l) => l.level === 'warn' && /Could not switch the JanitorAI page/.test(l.message)));
 });
 
 test('Bridge uses the live JanitorAI profile generation settings when SillyTavern sync is off', async () => {

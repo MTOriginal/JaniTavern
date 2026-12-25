@@ -30,12 +30,13 @@ function ascending(messages) {
  * create chat -> load it -> save the prompt as a user message -> generateAlpha -> save reply.
  */
 export class Bridge {
-  constructor({ client, getTarget, getConfig, resolvePersona, onLog }) {
+  constructor({ client, getTarget, getConfig, resolvePersona, onLog, onReplySaved }) {
     this.client = client;
     this.getTarget = getTarget;
     this.getConfig = getConfig;
     this.resolvePersona = resolvePersona;
     this.onLog = onLog ?? (() => {});
+    this.onReplySaved = onReplySaved;
   }
 
   async generate({ prompt, signal, overrides, onDelta } = {}) {
@@ -191,6 +192,7 @@ export class Bridge {
     }
     this.onLog('info', `Reply received (${content.length} chars, finish=${finishReason ?? 'none'})`);
 
+    let replySaved = false;
     if (content.trim()) {
       // Best effort: keep the fresh JanitorAI chat consistent when the user opens it.
       try {
@@ -205,8 +207,23 @@ export class Bridge {
             ? { metadata: botMetadata(generationRequestId, modelVersion) }
             : {}),
         });
+        replySaved = true;
       } catch (err) {
         this.onLog('warn', `Could not save the bot reply to chat ${chat.id}: ${err.message}`);
+      }
+    }
+
+    if (replySaved && typeof this.onReplySaved === 'function') {
+      try {
+        await this.onReplySaved({
+          chatId: String(chat.id),
+          characterId: chat.character_id ?? target.characterId,
+          characterName,
+          personaId: activePersona?.id ?? chat.persona_id ?? personaIdForNewChat ?? null,
+          messageCount: messages.length + 1,
+        });
+      } catch (err) {
+        this.onLog('warn', `Could not switch the JanitorAI page to chat ${chat.id}: ${err.message}`);
       }
     }
 

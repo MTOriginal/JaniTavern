@@ -41,6 +41,7 @@ let account = null;
 let accountToken = null;
 let target = null;
 let pendingChatLookup = null;
+let pendingChatNavigation = null;
 let logs = [];
 let statusTimer = null;
 let statusScheduled = null;
@@ -648,6 +649,13 @@ function helperCancelScript(originalValue) {
   })()`;
 }
 
+async function waitForPendingChatNavigation() {
+  if (!pendingChatNavigation) return;
+  await withTimeout(pendingChatNavigation, 10000, 'JanitorAI chat page did not finish loading.').catch((err) => {
+    log('debug', `Continuing before JanitorAI chat navigation finished: ${err.message}`);
+  });
+}
+
 async function runPageHelper({ action, draft, signal } = {}) {
   if (action !== 'enhance' && action !== 'write') {
     throw new BridgeError('Unknown prompt helper action.', { code: 'INVALID_HELPER_ACTION', status: 400 });
@@ -656,6 +664,7 @@ async function runPageHelper({ action, draft, signal } = {}) {
     throw new BridgeError('Write some text in the SillyTavern message box first.', { code: 'EMPTY_DRAFT', status: 400 });
   }
   const label = action === 'enhance' ? 'Enhance my draft' : 'Write something for me';
+  await waitForPendingChatNavigation();
   const contents = findHelperContents();
   if (!contents) {
     throw new BridgeError(
@@ -861,6 +870,50 @@ async function onJanitorNavigate(urlString) {
   } finally {
     if (pendingChatLookup === chatId) pendingChatLookup = null;
   }
+}
+
+function janitorPageContents() {
+  if (janitorWindow && !janitorWindow.isDestroyed()) {
+    const contents = janitorWindow.webContents;
+    if (!contents.isDestroyed()) return contents;
+  }
+  return liveJanitorContents().find((contents) => {
+    try {
+      return new URL(contents.getURL()).origin === ORIGIN;
+    } catch {
+      return false;
+    }
+  }) ?? null;
+}
+
+function navigateJanitorToChat(chatId) {
+  const contents = janitorPageContents();
+  if (!contents) return null;
+  const url = `${ORIGIN}/chats/${encodeURIComponent(String(chatId))}`;
+  log('info', `Showing new JanitorAI chat ${chatId} in the JanitorAI window.`);
+  const navigation = contents.loadURL(url).catch((err) => {
+    if (err?.code === 'ERR_ABORTED' || err?.errno === -3) return;
+    log('warn', `Could not open JanitorAI chat ${chatId}: ${err.message || err}`);
+  }).finally(() => {
+    if (pendingChatNavigation === navigation) pendingChatNavigation = null;
+  });
+  pendingChatNavigation = navigation;
+  return navigation;
+}
+
+function handleReplySaved(info) {
+  if (!info?.chatId) return;
+  const chatId = String(info.chatId);
+  target = {
+    chatId,
+    characterId: info.characterId ?? target?.characterId ?? null,
+    characterName: info.characterName || target?.characterName || '',
+    personaId: info.personaId ?? target?.personaId ?? null,
+    size: Number.isInteger(info.messageCount) ? info.messageCount : null,
+    detectedAt: Date.now(),
+  };
+  broadcastState();
+  navigateJanitorToChat(chatId);
 }
 
 function createJanitorWindow() {
@@ -1109,6 +1162,7 @@ app.whenReady().then(async () => {
     getConfig: () => settingsStore.get(),
     resolvePersona: resolvePagePersona,
     onLog: log,
+    onReplySaved: handleReplySaved,
   });
   registerIpc();
   createControlWindow();
