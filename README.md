@@ -72,10 +72,10 @@ The persona picker in JanitorAI changes page state, so JaniTavern reads it again
 When **Start a new JanitorAI chat for every prompt** is off, JaniTavern does not create a new chat or call the REST generation endpoints. Instead, it drives the real JanitorAI page that is open:
 
 1. It writes the newest user message into the JanitorAI composer and clicks the page's **Send** button.
-2. It waits for JanitorAI to finish generating, watching the page for the new bot reply, stop button, errors, and navigation to another chat.
-3. It reads the reply, splits any reasoning block out of the visible text, and returns the reply to SillyTavern in OpenAI format. The reply is already saved in the open chat by the JanitorAI page itself.
+2. It watches the page while JanitorAI generates, following the new bot reply as its text streams in and checking for the stop button, errors, and navigation to another chat.
+3. As the reply streams, JaniTavern forwards the visible text to SillyTavern in real time in OpenAI format, holding back reasoning blocks and partial thinking tags. When JanitorAI finishes, it returns any remaining visible text and the finish event. The reply is already saved in the open chat by the JanitorAI page itself.
 
-Open-chat mode uses the live JanitorAI page settings for generation. Temperature and max tokens sent by SillyTavern are shown in the Console but are not applied to the page request; use **Apply temperature and max tokens from each SillyTavern request** with the companion extension's generation sync to change the account/page values. Streamed responses are sent to SillyTavern after the JanitorAI page finishes generating, because the page does not forward token deltas. The **Switch the JanitorAI window to each new chat** option does not apply in this mode, and the JanitorAI window must be open on a signed-in character chat.
+Open-chat mode uses the live JanitorAI page settings for generation. Temperature and max tokens sent by SillyTavern are shown in the Console but are not applied to the page request; use **Apply temperature and max tokens from each SillyTavern request** with the companion extension's generation sync to change the account/page values. Long replies are allowed to run for up to 30 minutes before JaniTavern gives up. The **Switch the JanitorAI window to each new chat** option does not apply in this mode, and the JanitorAI window must be open on a signed-in character chat.
 
 ### Context limit
 
@@ -151,9 +151,9 @@ Outputs are written to `dist/`:
 
 | Command | Output |
 | --- | --- |
-| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.102.exe` |
-| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.102.exe` |
-| `npm run dist:zip` | `dist/JaniTavern-0.1.102-win-x64.zip` |
+| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.103.exe` |
+| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.103.exe` |
+| `npm run dist:zip` | `dist/JaniTavern-0.1.103-win-x64.zip` |
 
 The version in file names follows `package.json`. The app icon is `src/ui/icon.ico` (Windows/builder/installer) and `src/ui/icon.png` (window and UI favicon).
 
@@ -162,7 +162,7 @@ The version in file names follows `package.json`. The app icon is `src/ui/icon.i
 - `src/main.js`, `src/preload.cjs`, `src/ui/` — Electron shell, embedded JanitorAI window, page helpers, open-chat page driving, account/settings refresh, console store, and control panel with Settings dialog
 - `src/server/openai.js` — local/LAN server: `/v1/models`, `/v1/chat/completions` (new-chat or open-chat mode), `/health`, `/jani/generation-settings`, and `/jani/helper` (extension endpoints are local-only unless LAN mode is enabled)
 - `src/bridge.js` — one-prompt-to-one-fresh-chat flow and effective generation metadata
-- `src/lib/think.js` — splits reasoning blocks out of page replies
+- `src/lib/think.js` — splits reasoning blocks out of page replies and keeps live forward streaming safe around partial tags
 - `src/janitor/` — JanitorAI endpoint constants, auth-aware REST/SSE client, request body builder, account plan/context derivation
 - `src/console.js`, `src/lib/redact.js` — in-memory console entries, clipping, and secret redaction
 - `src/network.js` — LAN IPv4 address discovery

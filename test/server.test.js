@@ -176,6 +176,56 @@ test('sends bridge deltas as they arrive instead of waiting for the full reply',
   });
 });
 
+test('sends open-chat page deltas as they arrive instead of waiting for the full reply', async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  await withServer(
+    null,
+    { sendNewChat: false },
+    async ({ base }) => {
+      const res = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(userRequest({ stream: true })),
+        signal: AbortSignal.timeout(2000),
+      });
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let text = '';
+      try {
+        while (!text.includes('Page first ')) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          text += decoder.decode(value, { stream: true });
+        }
+        assert.match(text, /"content":"Page first "/);
+        assert.doesNotMatch(text, /second/);
+        release();
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          text += decoder.decode(value, { stream: true });
+        }
+      } finally {
+        release();
+      }
+      assert.match(text, /"content":"second"/);
+      assert.match(text, /"finish_reason":"stop"/);
+      assert.match(text, /data: \[DONE\]\n\n$/);
+    },
+    {
+      runPageChat: async ({ onDelta }) => {
+        onDelta('Page first ');
+        await gate;
+        onDelta('second');
+        return { content: 'Page first second', finishReason: 'stop', chatId: 'open-chat' };
+      },
+    },
+  );
+});
+
 test('reports stream failures as an SSE error event followed by [DONE]', async () => {
   await withServer(async () => {
     throw new JanitorError('Session expired', { status: 401, code: 'UNAUTHORIZED' });

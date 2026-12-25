@@ -11,13 +11,15 @@ import { sessionFromCookies, sessionFromJson } from './janitor/session.js';
 import { lanUrls } from './network.js';
 import { createConsoleStore } from './console.js';
 import { redactText } from './lib/redact.js';
-import { splitThinkContent } from './lib/think.js';
+import { splitThinkContent, streamThinkContent } from './lib/think.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ID = 'com.mtoriginal.janitavern';
 const USER_DATA_FOLDER = 'JaniTavern';
 const PARTITION = 'persist:janitorai';
 const HELPER_TIMEOUT_MS = 120000;
+const PAGE_CHAT_TIMEOUT_MS = 30 * 60 * 1000;
+const PAGE_CHAT_POLL_MS = 150;
 const EFFECTIVE_REFRESH_MS = 12000;
 
 app.setPath('userData', path.join(app.getPath('appData'), USER_DATA_FOLDER));
@@ -733,9 +735,11 @@ function pageChatStatusScript(baselineCount) {
       for (const entry of messages.slice(${count})) {
         const candidates = Array.isArray(entry) ? entry : [entry];
         for (const message of candidates) {
-          if (!message || !message.is_bot || message.is_main === false) continue;
-          if (typeof message.message !== 'string' || !message.message.trim()) continue;
-          newMessage = message;
+          if (!message || !message.is_bot) continue;
+          if (typeof message.message !== 'string' || !message.message) continue;
+          const isMain = message.is_main !== false;
+          const currentMain = Boolean(newMessage) && newMessage.is_main !== false;
+          if (!newMessage || isMain === currentMain || isMain) newMessage = message;
         }
       }
       const alerts = [...document.querySelectorAll('[role="alert"], [class*="toast"]')]
@@ -763,7 +767,7 @@ function pageChatStatusScript(baselineCount) {
         personaId: chatStore.activePersona?.id ?? chatStore.chatInfo?.chat?.persona_id ?? null,
         personaName: chatStore.activePersona?.name ?? null,
         busy,
-        newMessage: newMessage ? { id: newMessage.id ?? null, message: newMessage.message } : null,
+        newMessage: newMessage ? { id: newMessage.id ?? null, isMain: newMessage.is_main !== false, message: newMessage.message } : null,
         alerts,
         replyCutOff: generationStore?.lastReplyCutOff?.reason ?? null,
         generation: generation ? {
@@ -817,7 +821,7 @@ async function waitForPendingChatNavigation() {
   });
 }
 
-async function runPageChat({ prompt, signal } = {}) {
+async function runPageChat({ prompt, signal, onDelta } = {}) {
   const text = typeof prompt === 'string' ? prompt.trim() : '';
   if (!text) throw new BridgeError('The request has no user prompt.', { code: 'EMPTY_PROMPT', status: 400 });
   await waitForPendingChatNavigation();
@@ -855,6 +859,16 @@ async function runPageChat({ prompt, signal } = {}) {
     let candidateSince = null;
     let lastAlert = null;
     let completed = null;
+    let emitted = '';
+    const forwardVisible = (next) => {
+      if (!next) return;
+      if (next.length <= emitted.length || !next.startsWith(emitted)) return;
+      const delta = next.slice(emitted.length);
+      emitted = next;
+      if (typeof onDelta === 'function') {
+        try { onDelta(delta); } catch {}
+      }
+    };
     for (;;) {
       if (signal?.aborted) {
         const aborted = new Error('Aborted');
@@ -867,13 +881,13 @@ async function runPageChat({ prompt, signal } = {}) {
           status: 409,
         });
       }
-      if (Date.now() - startedAt > HELPER_TIMEOUT_MS) {
+      if (Date.now() - startedAt > PAGE_CHAT_TIMEOUT_MS) {
         throw new BridgeError(
-          `JanitorAI did not finish the reply within ${Math.round(HELPER_TIMEOUT_MS / 1000)} seconds.`,
+          `JanitorAI did not finish the reply within ${Math.round(PAGE_CHAT_TIMEOUT_MS / 60000)} minutes.`,
           { code: 'PAGE_CHAT_TIMEOUT', status: 504 },
         );
       }
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => setTimeout(resolve, PAGE_CHAT_POLL_MS));
       if (signal?.aborted || contents.isDestroyed()) continue;
 
       const status = await contents
@@ -894,27 +908,30 @@ async function runPageChat({ prompt, signal } = {}) {
       }
       if (status.alerts?.length) lastAlert = status.alerts[0];
 
+      if (status.newMessage?.message) {
+        sawActivity = true;
+        if (status.busy) {
+          sawBusy = true;
+          idleSince = null;
+        }
+        if (status.newMessage.message !== candidateRaw) {
+          candidateRaw = status.newMessage.message;
+          candidateSince = Date.now();
+          forwardVisible(streamThinkContent(candidateRaw));
+        }
+        if (!status.busy && candidateSince != null && Date.now() - candidateSince >= 400) {
+          completed = status;
+          break;
+        }
+        continue;
+      }
+
       if (status.busy) {
         sawBusy = true;
         sawActivity = true;
         idleSince = null;
         candidateRaw = null;
         candidateSince = null;
-        continue;
-      }
-
-      if (status.newMessage?.message) {
-        sawActivity = true;
-        idleSince = null;
-        if (status.newMessage.message !== candidateRaw) {
-          candidateRaw = status.newMessage.message;
-          candidateSince = Date.now();
-          continue;
-        }
-        if (candidateSince != null && Date.now() - candidateSince >= 500) {
-          completed = status;
-          break;
-        }
         continue;
       }
 
@@ -936,7 +953,9 @@ async function runPageChat({ prompt, signal } = {}) {
     }
 
     const { content, thinking } = splitThinkContent(completed.newMessage.message);
-    if (!content) {
+    forwardVisible(content);
+    const finalContent = content || emitted;
+    if (!finalContent) {
       throw new BridgeError('JanitorAI finished the reply but the message was empty.', {
         code: 'EMPTY_PAGE_REPLY',
         status: 502,
@@ -954,7 +973,7 @@ async function runPageChat({ prompt, signal } = {}) {
       broadcastState();
     }
     return {
-      content,
+      content: finalContent,
       thinking,
       finishReason: completed.replyCutOff === 'length' ? 'length' : 'stop',
       chatId: completed.chatId ?? target?.chatId ?? null,
