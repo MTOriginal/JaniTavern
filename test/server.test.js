@@ -438,12 +438,14 @@ test('allows generation settings and helpers from another device when LAN access
     apiKey: '',
     allowLan: true,
     syncGenerationSettings: false,
+    sendNewChat: false,
     janitorConfig: { generation_settings: { temperature: 1, max_new_token: 0 } },
   };
   const helperCalls = [];
   const server = createOpenAiServer({
     bridge: { generate: async () => ({ content: 'ok', finishReason: 'stop' }) },
     getSettings: () => settings,
+    runPageChat: async () => ({ content: 'Lan swipe', finishReason: 'stop', chatId: 'chat-lan' }),
     updateSettings: (patch) => {
       settings = {
         ...settings,
@@ -485,7 +487,29 @@ test('allows generation settings and helpers from another device when LAN access
     assert.equal((await res.json()).text, 'Lan result');
     assert.deepEqual(helperCalls, [{ action: 'enhance', draft: 'hello' }]);
 
+    res = await fetch(`${base}/jani/regenerate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).armed, true);
+    res = await fetch(`${base}/jani/regenerate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin },
+      body: JSON.stringify({ cancel: true }),
+    });
+    assert.equal(res.status, 200);
+
     settings = { ...settings, apiKey: 'secret-token' };
+    res = await fetch(`${base}/jani/regenerate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'invalid_api_key');
+
     res = await fetch(`${base}/jani/generation-settings`, {
       headers: { origin: lanOrigin },
     });
@@ -513,6 +537,14 @@ test('allows generation settings and helpers from another device when LAN access
     assert.equal(res.status, 200);
     assert.equal(helperCalls[1].action, 'write');
 
+    res = await fetch(`${base}/jani/regenerate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin, authorization: 'Bearer secret-token' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).armed, true);
+
     settings = { ...settings, allowLan: false };
     res = await fetch(`${base}/jani/helper`, {
       method: 'POST',
@@ -522,6 +554,18 @@ test('allows generation settings and helpers from another device when LAN access
         authorization: 'Bearer secret-token',
       },
       body: JSON.stringify({ action: 'write', draft: 'hello' }),
+    });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error.code, 'LOCAL_ONLY');
+
+    res = await fetch(`${base}/jani/regenerate`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: lanOrigin,
+        authorization: 'Bearer secret-token',
+      },
+      body: JSON.stringify({ cancel: true }),
     });
     assert.equal(res.status, 403);
     assert.equal((await res.json()).error.code, 'LOCAL_ONLY');
@@ -897,7 +941,6 @@ test('routes chat completions through the open JanitorAI chat when new chat per 
     assert.equal(pageCalls.length, 1);
     assert.equal(pageCalls[0].prompt, 'The newest prompt');
     assert.equal(pageCalls[0].regenerate, false);
-    assert.equal(typeof pageCalls[0].onStarted, 'function');
     assert.ok(pageCalls[0].signal);
     const openPromptDetails = Object.fromEntries(consoleEntries[0].details.map((detail) => [detail.label, detail.value]));
     assert.equal(openPromptDetails['Chat mode'], 'Send in the open JanitorAI chat');
@@ -924,24 +967,48 @@ test('routes chat completions through the open JanitorAI chat when new chat per 
     });
 
     consoleEntries.length = 0;
+    res = await post(userRequest());
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 2);
+    assert.equal(pageCalls[1].regenerate, false);
+
+    consoleEntries.length = 0;
+    res = await fetch(`${base}/jani/regenerate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).armed, true);
+    consoleEntries.length = 0;
+
     res = await post(userRequest({ stream: true }));
     assert.equal(res.status, 200);
     const sse = await res.text();
     assert.match(sse, /"content":"Open chat reply"/);
     assert.match(sse, /"finish_reason":"stop"/);
     assert.match(sse, /data: \[DONE\]\n\n$/);
-    assert.equal(pageCalls.length, 2);
-    assert.equal(pageCalls[1].regenerate, true);
+    assert.equal(pageCalls.length, 3);
+    assert.equal(pageCalls[2].regenerate, true);
+    assert.equal(consoleEntries[0].title, 'Swipe requested in JanitorAI');
     const regenPromptDetails = Object.fromEntries(consoleEntries[0].details.map((detail) => [detail.label, detail.value]));
     assert.equal(regenPromptDetails['Chat mode'], 'Regenerate the last reply in the open JanitorAI chat');
+
+    res = await post(userRequest());
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 4);
+    assert.equal(pageCalls[3].regenerate, false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
 });
 
-test('treats distinct open-chat requests as new prompts and repeated context as a swipe', async () => {
+test('arms one explicit open-chat swipe through /jani/regenerate', async () => {
   const pageCalls = [];
-  const settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
+  const logs = [];
+  let settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
   const server = createOpenAiServer({
     bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
     getSettings: () => settings,
@@ -950,47 +1017,118 @@ test('treats distinct open-chat requests as new prompts and repeated context as 
       args.onStarted?.();
       return { content: `Reply ${pageCalls.length}`, finishReason: 'stop', chatId: 'chat-1' };
     },
+    onLog: (level, message) => logs.push({ level, message }),
   });
   await listenForTest(server);
   const base = `http://127.0.0.1:${server.address().port}`;
-  const post = (messages) => fetch(`${base}/v1/chat/completions`, {
+  const postChat = (messages = userRequest().messages) => fetch(`${base}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'janitorai', messages }),
   });
+  const arm = (body = {}) => fetch(`${base}/jani/regenerate`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
   try {
-    const first = [
-      { role: 'system', content: 'System prompt' },
-      { role: 'user', content: 'First prompt' },
-    ];
-    let res = await post(first);
+    let res = await postChat();
     assert.equal(res.status, 200);
     await res.json();
-    assert.equal(pageCalls[0].prompt, 'First prompt');
+    res = await postChat();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 2);
     assert.equal(pageCalls[0].regenerate, false);
-
-    const second = [
-      ...first,
-      { role: 'assistant', content: 'Reply 1' },
-      { role: 'user', content: 'Second prompt' },
-    ];
-    res = await post(second);
-    assert.equal(res.status, 200);
-    await res.json();
-    assert.equal(pageCalls[1].prompt, 'Second prompt');
     assert.equal(pageCalls[1].regenerate, false);
 
-    res = await post(second);
+    res = await arm();
+    assert.equal(res.status, 200);
+    let payload = await res.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.armed, true);
+    assert.equal(payload.expiresInMs > 0, true);
+
+    res = await postChat();
     assert.equal(res.status, 200);
     await res.json();
-    assert.equal(pageCalls[2].prompt, 'Second prompt');
+    assert.equal(pageCalls.length, 3);
     assert.equal(pageCalls[2].regenerate, true);
+
+    res = await postChat();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls[3].regenerate, false);
+
+    res = await arm();
+    assert.equal(res.status, 200);
+    await res.json();
+    res = await arm({ cancel: true });
+    assert.equal(res.status, 200);
+    payload = await res.json();
+    assert.equal(payload.armed, false);
+    assert.equal(payload.cancelled, true);
+    res = await postChat();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls[4].regenerate, false);
+
+    settings = { ...settings, sendNewChat: true };
+    res = await arm();
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).error.code, 'OPEN_CHAT_DISABLED');
+
+    res = await fetch(`${base}/jani/regenerate`);
+    assert.equal(res.status, 405);
+    assert.ok(logs.some((entry) => /Next open-chat SillyTavern request will swipe/.test(entry.message)));
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
 });
 
-test('does not treat a retry after a failed open-chat start as a swipe', async () => {
+test('expires an armed open-chat swipe after its TTL', async () => {
+  const pageCalls = [];
+  const settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runPageChat: async (args) => {
+      pageCalls.push(args);
+      return { content: `Reply ${pageCalls.length}`, finishReason: 'stop', chatId: 'chat-1' };
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const postChat = () => fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'janitorai', messages: userRequest().messages }),
+  });
+  const realDateNow = Date.now;
+  let fakeNow = realDateNow();
+  Date.now = () => fakeNow;
+  try {
+    let res = await fetch(`${base}/jani/regenerate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).armed, true);
+
+    fakeNow += 61_000;
+    res = await postChat();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 1);
+    assert.equal(pageCalls[0].regenerate, false);
+  } finally {
+    Date.now = realDateNow;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('keeps a retry after a failed open-chat start as a normal send', async () => {
   const pageCalls = [];
   let attempts = 0;
   const settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
@@ -1063,7 +1201,7 @@ test('serializes the whole SillyTavern prompt when sendWholePrompt is on', async
   );
 });
 
-test('sends the whole prompt in open-chat mode and still detects swipes', async () => {
+test('sends the whole prompt in open-chat mode and swipes only when armed', async () => {
   const pageCalls = [];
   const settings = {
     apiKey: '',
@@ -1104,8 +1242,22 @@ test('sends the whole prompt in open-chat mode and still detects swipes', async 
     assert.equal(pageCalls.length, 2);
     assert.equal(pageCalls[0].prompt, '[System]\nMain prompt\n\n[User]\nHello there');
     assert.equal(pageCalls[0].regenerate, false);
-    assert.equal(pageCalls[1].regenerate, true);
+    assert.equal(pageCalls[1].regenerate, false);
     assert.equal(pageCalls[1].prompt, pageCalls[0].prompt);
+
+    res = await fetch(`${base}/jani/regenerate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200);
+    await res.json();
+    res = await post();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 3);
+    assert.equal(pageCalls[2].regenerate, true);
+    assert.equal(pageCalls[2].prompt, pageCalls[0].prompt);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -1120,15 +1272,24 @@ test('returns PAGE_CHAT_UNAVAILABLE when open-chat mode has no page runner', asy
   await listenForTest(server);
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
-    const res = await fetch(`${base}/v1/chat/completions`, {
+    let res = await fetch(`${base}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(userRequest()),
     });
     assert.equal(res.status, 503);
-    const json = await res.json();
+    let json = await res.json();
     assert.equal(json.error.code, 'PAGE_CHAT_UNAVAILABLE');
     assert.match(json.error.message, /Open-chat mode is not available/);
+
+    res = await fetch(`${base}/jani/regenerate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 503);
+    json = await res.json();
+    assert.equal(json.error.code, 'PAGE_CHAT_UNAVAILABLE');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

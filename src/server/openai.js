@@ -1,11 +1,12 @@
 import http from 'node:http';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { SerialQueue } from '../lib/queue.js';
 import { JanitorError } from '../janitor/client.js';
 import { BridgeError } from '../bridge.js';
 
 const MODEL_ID = 'janitorai';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const REGENERATE_ARM_TTL_MS = 60_000;
 
 function sendJson(res, status, payload) {
   if (res.writableEnded || res.destroyed) return;
@@ -82,13 +83,11 @@ function buildWholePrompt(messages) {
   return blocks.join('\n\n');
 }
 
-function messagesSignature(messages) {
-  const normalized = messages.map((message) => [
-    typeof message?.role === 'string' ? message.role : '',
-    typeof message?.name === 'string' ? message.name : '',
-    contentToText(message?.content),
-  ]);
-  return createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+function consumeRegenerateArm(state, now = Date.now()) {
+  if (!state) return false;
+  const armedAt = Number(state.regenerateArmedAt) || 0;
+  state.regenerateArmedAt = 0;
+  return armedAt > 0 && now - armedAt <= REGENERATE_ARM_TTL_MS;
 }
 
 function estimateTokens(text) {
@@ -309,7 +308,7 @@ export function createOpenAiServer({
   runPageChat = null,
   getEffectiveSettings = null,
 }) {
-  const openChatState = { lastSignature: null };
+  const openChatState = { regenerateArmedAt: 0 };
   const server = http.createServer(async (req, res) => {
     res.setHeader('access-control-allow-origin', '*');
     res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
@@ -444,6 +443,43 @@ export function createOpenAiServer({
           ],
         });
         sendJson(res, 200, generationSettingsPayload(next, { effective }));
+        return;
+      }
+
+      if (url.pathname === '/jani/regenerate') {
+        const current = getSettings();
+        const denied = checkExtensionAccess(req, current);
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/regenerate.`, { code: 'method_not_allowed' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (body.cancel === true) {
+          const hadArmed = openChatState.regenerateArmedAt > 0;
+          openChatState.regenerateArmedAt = 0;
+          if (hadArmed) onLog('info', 'Cancelled the pending open-chat swipe.');
+          sendJson(res, 200, { ok: true, armed: false, cancelled: hadArmed });
+          return;
+        }
+        if (typeof runPageChat !== 'function') {
+          sendApiError(res, 503, 'Open-chat mode is not available. Restart JaniTavern before swiping in the open chat.', {
+            code: 'PAGE_CHAT_UNAVAILABLE',
+          });
+          return;
+        }
+        if (current.sendNewChat !== false) {
+          sendApiError(res, 409, 'Turn off "Start a new JanitorAI chat for every prompt" in JaniTavern Settings to swipe the open JanitorAI chat.', {
+            code: 'OPEN_CHAT_DISABLED',
+          });
+          return;
+        }
+        openChatState.regenerateArmedAt = Date.now();
+        onLog('info', 'Next open-chat SillyTavern request will swipe the last JanitorAI reply.');
+        sendJson(res, 200, { ok: true, armed: true, expiresInMs: REGENERATE_ARM_TTL_MS });
         return;
       }
 
@@ -628,8 +664,11 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
   }
   const settings = getSettings();
   const sendWholePrompt = settings.sendWholePrompt === true;
+  const sendInOpenChat = settings.sendNewChat === false;
+  const regenerate = sendInOpenChat && consumeRegenerateArm(openChatState);
+  if (!sendInOpenChat && openChatState) openChatState.regenerateArmedAt = 0;
   const prompt = sendWholePrompt ? buildWholePrompt(body.messages) : extractPrompt(body.messages);
-  if (!prompt) {
+  if (!prompt && !regenerate) {
     sendApiError(
       res,
       400,
@@ -647,7 +686,6 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
 
   const stream = body.stream === true;
   const model = typeof body.model === 'string' && body.model ? body.model : MODEL_ID;
-  const sendInOpenChat = settings.sendNewChat === false;
   if (sendInOpenChat && typeof runPageChat !== 'function') {
     sendApiError(res, 503, 'Open-chat mode is not available. Turn on "Start a new JanitorAI chat for every prompt" in Settings, or restart JaniTavern.', {
       type: 'bridge_error',
@@ -655,18 +693,9 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
     });
     return;
   }
-  const signature = messagesSignature(body.messages);
-  const regenerate = sendInOpenChat && openChatState?.lastSignature === signature;
-  if (!sendInOpenChat && openChatState) openChatState.lastSignature = null;
   const generate = (args) => {
     if (!sendInOpenChat) return bridge.generate(args);
-    return runPageChat({
-      ...args,
-      regenerate,
-      onStarted: () => {
-        if (openChatState) openChatState.lastSignature = signature;
-      },
-    });
+    return runPageChat({ ...args, regenerate });
   };
   const overrides = {};
   if (settings.syncGenerationSettings) {
@@ -679,8 +708,8 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
   const startedAt = Date.now();
   onConsole({
     kind: 'prompt',
-    title: 'Prompt sent to JanitorAI',
-    prompt,
+    title: regenerate ? 'Swipe requested in JanitorAI' : 'Prompt sent to JanitorAI',
+    prompt: prompt || (regenerate ? 'Regenerate the last JanitorAI reply in the open chat' : ''),
     details: [
       { label: 'Channel', value: 'SillyTavern chat completion' },
       {
