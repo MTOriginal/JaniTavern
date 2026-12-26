@@ -8,6 +8,7 @@ export const DEFAULT_SETTINGS = {
   allowLan: false,
   syncGenerationSettings: false,
   sendNewChat: true,
+  sendWholePrompt: false,
   redirectToNewChat: true,
   janitorConfig: JANITOR_DEFAULT_CONFIG,
 };
@@ -39,6 +40,7 @@ export function sanitizeSettingsPatch(patch) {
   if (typeof patch.allowLan === 'boolean') out.allowLan = patch.allowLan;
   if (typeof patch.syncGenerationSettings === 'boolean') out.syncGenerationSettings = patch.syncGenerationSettings;
   if (typeof patch.sendNewChat === 'boolean') out.sendNewChat = patch.sendNewChat;
+  if (typeof patch.sendWholePrompt === 'boolean') out.sendWholePrompt = patch.sendWholePrompt;
   if (typeof patch.redirectToNewChat === 'boolean') out.redirectToNewChat = patch.redirectToNewChat;
   return out;
 }

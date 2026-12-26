@@ -844,6 +844,7 @@ test('routes chat completions through the open JanitorAI chat when new chat per 
   };
   const runPageChat = async (args) => {
     pageCalls.push(args);
+    args.onStarted?.();
     return {
       content: 'Open chat reply',
       finishReason: 'stop',
@@ -895,9 +896,12 @@ test('routes chat completions through the open JanitorAI chat when new chat per 
     assert.equal(bridgeCalls.length, 1);
     assert.equal(pageCalls.length, 1);
     assert.equal(pageCalls[0].prompt, 'The newest prompt');
+    assert.equal(pageCalls[0].regenerate, false);
+    assert.equal(typeof pageCalls[0].onStarted, 'function');
     assert.ok(pageCalls[0].signal);
     const openPromptDetails = Object.fromEntries(consoleEntries[0].details.map((detail) => [detail.label, detail.value]));
     assert.equal(openPromptDetails['Chat mode'], 'Send in the open JanitorAI chat');
+    assert.equal(openPromptDetails['Prompt mode'], 'Latest message');
     const replyDetails = Object.fromEntries(consoleEntries[1].details.map((detail) => [detail.label, detail.value]));
     assert.equal(replyDetails['JanitorAI chat'], 'open-chat');
     assert.equal(replyDetails.Bot, 'Vanessa');
@@ -927,6 +931,181 @@ test('routes chat completions through the open JanitorAI chat when new chat per 
     assert.match(sse, /"finish_reason":"stop"/);
     assert.match(sse, /data: \[DONE\]\n\n$/);
     assert.equal(pageCalls.length, 2);
+    assert.equal(pageCalls[1].regenerate, true);
+    const regenPromptDetails = Object.fromEntries(consoleEntries[0].details.map((detail) => [detail.label, detail.value]));
+    assert.equal(regenPromptDetails['Chat mode'], 'Regenerate the last reply in the open JanitorAI chat');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('treats distinct open-chat requests as new prompts and repeated context as a swipe', async () => {
+  const pageCalls = [];
+  const settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runPageChat: async (args) => {
+      pageCalls.push(args);
+      args.onStarted?.();
+      return { content: `Reply ${pageCalls.length}`, finishReason: 'stop', chatId: 'chat-1' };
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (messages) => fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'janitorai', messages }),
+  });
+  try {
+    const first = [
+      { role: 'system', content: 'System prompt' },
+      { role: 'user', content: 'First prompt' },
+    ];
+    let res = await post(first);
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls[0].prompt, 'First prompt');
+    assert.equal(pageCalls[0].regenerate, false);
+
+    const second = [
+      ...first,
+      { role: 'assistant', content: 'Reply 1' },
+      { role: 'user', content: 'Second prompt' },
+    ];
+    res = await post(second);
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls[1].prompt, 'Second prompt');
+    assert.equal(pageCalls[1].regenerate, false);
+
+    res = await post(second);
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls[2].prompt, 'Second prompt');
+    assert.equal(pageCalls[2].regenerate, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('does not treat a retry after a failed open-chat start as a swipe', async () => {
+  const pageCalls = [];
+  let attempts = 0;
+  const settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runPageChat: async (args) => {
+      pageCalls.push(args);
+      attempts += 1;
+      if (attempts === 1) {
+        throw new BridgeError('JanitorAI is busy in the open chat.', { code: 'BUSY', status: 409 });
+      }
+      args.onStarted?.();
+      return { content: 'Recovered reply', finishReason: 'stop', chatId: 'chat-1' };
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = () => fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(userRequest()),
+  });
+  try {
+    let res = await post();
+    assert.equal(res.status, 409);
+    res = await post();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 2);
+    assert.equal(pageCalls[0].regenerate, false);
+    assert.equal(pageCalls[1].regenerate, false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('serializes the whole SillyTavern prompt when sendWholePrompt is on', async () => {
+  const seen = [];
+  const consoleEntries = [];
+  await withServer(
+    async (args) => {
+      seen.push(args);
+      return { content: 'Whole prompt reply', finishReason: 'stop' };
+    },
+    { sendWholePrompt: true },
+    async ({ base }) => {
+      const res = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(userRequest({
+          messages: [
+            { role: 'system', content: 'You are a helpful character card.' },
+            { role: 'assistant', name: 'Alice', content: 'Earlier reply' },
+            { role: 'user', content: 'The newest prompt' },
+          ],
+        })),
+      });
+      assert.equal(res.status, 200);
+      const json = await res.json();
+      assert.equal(
+        seen[0].prompt,
+        '[System]\nYou are a helpful character card.\n\n[Assistant: Alice]\nEarlier reply\n\n[User]\nThe newest prompt',
+      );
+      assert.ok(json.usage.prompt_tokens > Math.ceil('The newest prompt'.length / 4));
+      const details = Object.fromEntries(consoleEntries[0].details.map((detail) => [detail.label, detail.value]));
+      assert.equal(details['Prompt mode'], 'Whole SillyTavern prompt');
+    },
+    { onConsole: (entry) => consoleEntries.push(entry) },
+  );
+});
+
+test('sends the whole prompt in open-chat mode and still detects swipes', async () => {
+  const pageCalls = [];
+  const settings = {
+    apiKey: '',
+    syncGenerationSettings: false,
+    sendNewChat: false,
+    sendWholePrompt: true,
+  };
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runPageChat: async (args) => {
+      pageCalls.push(args);
+      args.onStarted?.();
+      return { content: 'Open whole reply', finishReason: 'stop', chatId: 'chat-1' };
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const body = JSON.stringify({
+    model: 'janitorai',
+    messages: [
+      { role: 'system', content: 'Main prompt' },
+      { role: 'user', content: 'Hello there' },
+    ],
+  });
+  const post = () => fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body,
+  });
+  try {
+    let res = await post();
+    assert.equal(res.status, 200);
+    await res.json();
+    res = await post();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 2);
+    assert.equal(pageCalls[0].prompt, '[System]\nMain prompt\n\n[User]\nHello there');
+    assert.equal(pageCalls[0].regenerate, false);
+    assert.equal(pageCalls[1].regenerate, true);
+    assert.equal(pageCalls[1].prompt, pageCalls[0].prompt);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

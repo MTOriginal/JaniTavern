@@ -129,7 +129,13 @@
             <input id="send-new-chat" name="sendNewChat" type="checkbox" aria-describedby="send-new-chat-hint" />
             <label for="send-new-chat">Start a new JanitorAI chat for every prompt</label>
           </div>
-          <p class="hint check-hint" id="send-new-chat-hint">On, each SillyTavern request creates a new chat with the active bot. Off, JaniTavern types the prompt into the open JanitorAI chat and clicks its Send button, like the prompt helpers.</p>
+          <p class="hint check-hint" id="send-new-chat-hint">On, each SillyTavern request creates a new chat with the active bot. Off, JaniTavern types the prompt into the open JanitorAI chat and clicks its Send button, like the prompt helpers. SillyTavern swipes and regenerates click JanitorAI's Regenerate or next reply button instead.</p>
+
+          <div class="check">
+            <input id="send-whole-prompt" name="sendWholePrompt" type="checkbox" aria-describedby="send-whole-prompt-hint" />
+            <label for="send-whole-prompt">Send SillyTavern Whole Prompt</label>
+          </div>
+          <p class="hint check-hint" id="send-whole-prompt-hint">Off, only the newest message is sent to JanitorAI. On, everything SillyTavern puts in its request (main prompt, world info, persona, character fields, scenario, examples, chat history, and instructions) is sent together as one prompt.</p>
 
           <div class="check" id="redirect-check">
             <input id="redirect-new-chat" name="redirectToNewChat" type="checkbox" aria-describedby="redirect-new-chat-hint" />

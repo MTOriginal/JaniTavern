@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { SerialQueue } from '../lib/queue.js';
 import { JanitorError } from '../janitor/client.js';
 import { BridgeError } from '../bridge.js';
@@ -66,6 +66,29 @@ function extractPrompt(messages) {
     if (text) return text;
   }
   return '';
+}
+
+function buildWholePrompt(messages) {
+  const blocks = [];
+  for (const message of messages) {
+    if (!message || typeof message !== 'object') continue;
+    const text = contentToText(message.content).trim();
+    if (!text) continue;
+    const rawRole = typeof message.role === 'string' ? message.role.trim() : '';
+    const role = rawRole ? rawRole.charAt(0).toUpperCase() + rawRole.slice(1) : 'Message';
+    const name = typeof message.name === 'string' && message.name.trim() ? `: ${message.name.trim()}` : '';
+    blocks.push(`[${role}${name}]\n${text}`);
+  }
+  return blocks.join('\n\n');
+}
+
+function messagesSignature(messages) {
+  const normalized = messages.map((message) => [
+    typeof message?.role === 'string' ? message.role : '',
+    typeof message?.name === 'string' ? message.name : '',
+    contentToText(message?.content),
+  ]);
+  return createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
 }
 
 function estimateTokens(text) {
@@ -286,6 +309,7 @@ export function createOpenAiServer({
   runPageChat = null,
   getEffectiveSettings = null,
 }) {
+  const openChatState = { lastSignature: null };
   const server = http.createServer(async (req, res) => {
     res.setHeader('access-control-allow-origin', '*');
     res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
@@ -456,7 +480,16 @@ export function createOpenAiServer({
       }
 
       if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
-        await handleChatCompletions(req, res, { bridge, queue, getSettings, onLog, onConsole, onEffective, runPageChat });
+        await handleChatCompletions(req, res, {
+          bridge,
+          queue,
+          getSettings,
+          onLog,
+          onConsole,
+          onEffective,
+          runPageChat,
+          openChatState,
+        });
         return;
       }
 
@@ -587,15 +620,23 @@ async function handleHelper(req, res, { runHelper, queue, onLog, onConsole, onEf
   }
 }
 
-async function handleChatCompletions(req, res, { bridge, queue, getSettings, onLog, onConsole, onEffective, runPageChat }) {
+async function handleChatCompletions(req, res, { bridge, queue, getSettings, onLog, onConsole, onEffective, runPageChat, openChatState }) {
   const body = await readJsonBody(req);
   if (!Array.isArray(body.messages)) {
     sendApiError(res, 400, '`messages` must be an array.');
     return;
   }
-  const prompt = extractPrompt(body.messages);
+  const settings = getSettings();
+  const sendWholePrompt = settings.sendWholePrompt === true;
+  const prompt = sendWholePrompt ? buildWholePrompt(body.messages) : extractPrompt(body.messages);
   if (!prompt) {
-    sendApiError(res, 400, 'No user message with text content was found in `messages`.');
+    sendApiError(
+      res,
+      400,
+      sendWholePrompt
+        ? 'No message with text content was found in `messages`.'
+        : 'No user message with text content was found in `messages`.',
+    );
     return;
   }
 
@@ -606,7 +647,6 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
 
   const stream = body.stream === true;
   const model = typeof body.model === 'string' && body.model ? body.model : MODEL_ID;
-  const settings = getSettings();
   const sendInOpenChat = settings.sendNewChat === false;
   if (sendInOpenChat && typeof runPageChat !== 'function') {
     sendApiError(res, 503, 'Open-chat mode is not available. Turn on "Start a new JanitorAI chat for every prompt" in Settings, or restart JaniTavern.', {
@@ -615,7 +655,19 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
     });
     return;
   }
-  const generate = (args) => (sendInOpenChat ? runPageChat(args) : bridge.generate(args));
+  const signature = messagesSignature(body.messages);
+  const regenerate = sendInOpenChat && openChatState?.lastSignature === signature;
+  if (!sendInOpenChat && openChatState) openChatState.lastSignature = null;
+  const generate = (args) => {
+    if (!sendInOpenChat) return bridge.generate(args);
+    return runPageChat({
+      ...args,
+      regenerate,
+      onStarted: () => {
+        if (openChatState) openChatState.lastSignature = signature;
+      },
+    });
+  };
   const overrides = {};
   if (settings.syncGenerationSettings) {
     if (typeof body.temperature === 'number') overrides.temperature = body.temperature;
@@ -631,7 +683,15 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
     prompt,
     details: [
       { label: 'Channel', value: 'SillyTavern chat completion' },
-      { label: 'Chat mode', value: sendInOpenChat ? 'Send in the open JanitorAI chat' : 'Start a new JanitorAI chat' },
+      {
+        label: 'Chat mode',
+        value: sendInOpenChat
+          ? regenerate
+            ? 'Regenerate the last reply in the open JanitorAI chat'
+            : 'Send in the open JanitorAI chat'
+          : 'Start a new JanitorAI chat',
+      },
+      { label: 'Prompt mode', value: sendWholePrompt ? 'Whole SillyTavern prompt' : 'Latest message' },
       { label: 'Model', value: model },
       { label: 'Response mode', value: stream ? 'streamed' : 'complete' },
       { label: 'Messages in request', value: summarizeRoles(body.messages) },

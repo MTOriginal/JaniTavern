@@ -29,6 +29,7 @@ const els = {
   serverStatus: document.getElementById('server-status'),
   form: document.getElementById('settings-form'),
   sendNewChat: document.getElementById('send-new-chat'),
+  sendWholePrompt: document.getElementById('send-whole-prompt'),
   redirectNewChat: document.getElementById('redirect-new-chat'),
   redirectCheck: document.getElementById('redirect-check'),
   redirectNewChatHint: document.getElementById('redirect-new-chat-hint'),
@@ -204,7 +205,8 @@ function renderSettingsSummary(state) {
     : settings.redirectToNewChat === false
       ? 'New chat, window stays'
       : 'New chat, window switches';
-  els.settingsSummary.textContent = `Port ${settings.port ?? server.port} · ${key} · ${lan} · ${mode}`;
+  const prompt = settings.sendWholePrompt ? 'whole prompt' : 'latest message';
+  els.settingsSummary.textContent = `Port ${settings.port ?? server.port} · ${key} · ${lan} · ${mode} · ${prompt}`;
 }
 
 function renderServer(state) {
@@ -245,6 +247,7 @@ function syncSettingsForm(state, force = false) {
   els.allowLan.checked = Boolean(state.settings.allowLan);
   els.syncSettings.checked = Boolean(state.settings.syncGenerationSettings);
   els.sendNewChat.checked = state.settings.sendNewChat !== false;
+  els.sendWholePrompt.checked = state.settings.sendWholePrompt === true;
   els.redirectNewChat.checked = state.settings.redirectToNewChat !== false;
   formLoaded = true;
   if (!formDirty) els.port.removeAttribute('aria-invalid');
@@ -491,6 +494,7 @@ els.form.addEventListener('submit', async (event) => {
     allowLan: els.allowLan.checked,
     syncGenerationSettings: els.syncSettings.checked,
     sendNewChat: els.sendNewChat.checked,
+    sendWholePrompt: els.sendWholePrompt.checked,
     redirectToNewChat: els.redirectNewChat.checked,
   };
   saving = true;

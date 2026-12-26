@@ -34,10 +34,11 @@ One column, top to bottom, in the order the user needs:
    Each row is a real state with a square marker, not an estimate.
 4. **Endpoint.** The URL SillyTavern uses, the LAN addresses when enabled, and a
    one-line summary of the saved Settings (port, API key state, LAN state, chat
-   mode). Configuration inputs live in the Settings dialog.
+   mode, prompt mode). Configuration inputs live in the Settings dialog.
 5. **Console.** Prompt and reply transcripts, helper requests and results,
    settings sync attempts, errors, and effective JanitorAI generation values.
-   Each prompt also records which chat mode handled it. Copy all and Clear
+   Each prompt also records which chat mode handled it and whether it sent the
+   latest message or the whole SillyTavern prompt. Copy all and Clear
    actions sit beside the heading. The empty state says what fills it. Long text
    scrolls inside its block so the page does not grow without bound; details use
    a two-column ledger grid that falls back to one column at narrow widths. Tags
@@ -46,10 +47,11 @@ One column, top to bottom, in the order the user needs:
 6. **Activity.** A scrolling log, newest last, with an honest empty state.
 7. **Settings dialog.** A native modal dialog opened from the masthead, over a
    dimmed page. Two groups keep form fields orderly: **Chat behavior** (new chat
-   per prompt, switch the JanitorAI window to each new chat) and **Connection**
-   (port, API key, LAN mode, SillyTavern generation sync). Save, Cancel, and
-   Close actions sit at the bottom. While new-chat mode is off, the
-   window-switch switch is disabled and dimmed but keeps its saved value.
+   per prompt, send the whole SillyTavern prompt, switch the JanitorAI window to
+   each new chat) and **Connection** (port, API key, LAN mode, SillyTavern
+   generation sync). Save, Cancel, and Close actions sit at the bottom. While
+   new-chat mode is off, the window-switch switch is disabled and dimmed but
+   keeps its saved value.
 
 ## Decisions
 
@@ -76,3 +78,7 @@ One column, top to bottom, in the order the user needs:
 - The window-switch option is shown disabled and dimmed rather than hidden when
   new-chat mode is off, so users can see it exists and understand that its saved
   value will apply again once new-chat mode is turned back on.
+- **Send SillyTavern Whole Prompt** sits directly under the new-chat switch
+  because it applies to both chat modes. It is off by default so existing
+  behavior stays the newest user message only; turning it on sends every
+  message SillyTavern builds as one labeled prompt.
