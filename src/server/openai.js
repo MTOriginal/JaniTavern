@@ -8,7 +8,7 @@ const MODEL_ID = 'janitorai';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const REGENERATE_ARM_TTL_MS = 60_000;
 const CONTINUE_ARM_TTL_MS = 60_000;
-const APP_SETTING_KEYS = ['sendNewChat', 'sendWholePrompt', 'redirectToNewChat'];
+const APP_SETTING_KEYS = ['sendNewChat', 'sendWholePrompt', 'redirectToNewChat', 'shortResponses'];
 const CONNECTION_SETTING_KEYS = ['apiKey', 'port', 'allowLan', 'syncGenerationSettings'];
 
 function sendJson(res, status, payload) {
@@ -190,15 +190,21 @@ function formatDuration(ms) {
   return `${(Math.max(0, ms) / 1000).toFixed(1)} s`;
 }
 
-function formatRequested(temperature, maxTokens) {
+function formatResponseLength(value) {
+  if (typeof value !== 'boolean') return 'unset';
+  return value ? 'Shorter' : 'Standard';
+}
+
+function formatRequested(temperature, maxTokens, shortResponses) {
   const parts = [];
   if (temperature !== undefined && temperature !== null) parts.push(`temperature ${temperature}`);
   if (maxTokens !== undefined && maxTokens !== null) parts.push(`max tokens ${maxTokens}`);
+  if (typeof shortResponses === 'boolean') parts.push(`response length ${formatResponseLength(shortResponses)}`);
   return parts.length ? parts.join(', ') : 'none';
 }
 
 function formatEffective(effective) {
-  return `temperature ${formatSetting(effective?.temperature)}, max tokens ${formatSetting(effective?.maxNewTokens)}`;
+  return `temperature ${formatSetting(effective?.temperature)}, max tokens ${formatSetting(effective?.maxNewTokens)}, response length ${formatResponseLength(effective?.shortResponses)}`;
 }
 
 function summarizeRoles(messages) {
@@ -223,6 +229,8 @@ function sourceLabel(source) {
       return 'SillyTavern sync';
     case 'sillytavern-request':
       return 'SillyTavern request';
+    case 'janitavern-setting':
+      return 'JaniTavern setting';
     case 'defaults':
       return 'JaniTavern default';
     default:
@@ -235,15 +243,21 @@ function generationDetails(generation) {
   const details = [
     { label: 'Effective temperature', value: `${formatSetting(generation.temperature)} (${sourceLabel(generation.sources?.temperature)})` },
     { label: 'Effective max tokens', value: `${formatSetting(generation.maxNewTokens)} (${sourceLabel(generation.sources?.maxNewTokens)})` },
+    {
+      label: 'Effective response length',
+      value: `${formatResponseLength(generation.shortResponses)} (${sourceLabel(generation.sources?.shortResponses)})`,
+    },
     { label: 'Context limit', value: formatSetting(generation.contextLength) },
   ];
   if (
     generation.profile &&
-    (generation.sources?.temperature !== 'janitorai-profile' || generation.sources?.maxNewTokens !== 'janitorai-profile')
+    (generation.sources?.temperature !== 'janitorai-profile' ||
+      generation.sources?.maxNewTokens !== 'janitorai-profile' ||
+      generation.sources?.shortResponses !== 'janitorai-profile')
   ) {
     details.push({
       label: 'JanitorAI profile',
-      value: `temperature ${formatSetting(generation.profile.temperature)}, max tokens ${formatSetting(generation.profile.maxNewTokens)}`,
+      value: `temperature ${formatSetting(generation.profile.temperature)}, max tokens ${formatSetting(generation.profile.maxNewTokens)}, response length ${formatResponseLength(generation.profile.shortResponses)}`,
     });
   }
   if (
@@ -260,10 +274,11 @@ function generationDetails(generation) {
 
 function pickEffective(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  if (raw.temperature == null && raw.maxNewTokens == null) return null;
+  if (raw.temperature == null && raw.maxNewTokens == null && typeof raw.shortResponses !== 'boolean') return null;
   return {
     temperature: typeof raw.temperature === 'number' ? raw.temperature : null,
     maxNewTokens: typeof raw.maxNewTokens === 'number' ? raw.maxNewTokens : null,
+    shortResponses: typeof raw.shortResponses === 'boolean' ? raw.shortResponses : null,
     contextLength: typeof raw.contextLength === 'number' ? raw.contextLength : null,
     source: raw.source === 'janitorai' ? 'janitorai' : raw.source ?? 'janitorai',
   };
@@ -276,6 +291,7 @@ function appSettingsPayload(settings) {
       sendNewChat: settings.sendNewChat !== false,
       sendWholePrompt: settings.sendWholePrompt === true,
       redirectToNewChat: settings.redirectToNewChat !== false,
+      shortResponses: settings.shortResponses === true,
     },
   };
 }
@@ -286,6 +302,7 @@ function describeAppSettings(settings) {
     `new chat ${values.sendNewChat ? 'on' : 'off'}`,
     `whole prompt ${values.sendWholePrompt ? 'on' : 'off'}`,
     `switch window ${values.redirectToNewChat ? 'on' : 'off'}`,
+    `response length ${formatResponseLength(values.shortResponses)}`,
   ].join(', ');
 }
 
@@ -293,20 +310,32 @@ function generationSettingsPayload(settings, { effective = null } = {}) {
   const generation = settings.janitorConfig?.generation_settings ?? {};
   const localTemperature = typeof generation.temperature === 'number' ? generation.temperature : null;
   const localMaxNewTokens = typeof generation.max_new_token === 'number' ? generation.max_new_token : null;
+  const localShortResponses =
+    typeof settings.shortResponses === 'boolean'
+      ? settings.shortResponses
+      : generation.enable_short_responses === true;
   const localContext = typeof generation.context_length === 'number' ? generation.context_length : null;
   const resolved = effective
     ? {
         temperature: typeof effective.temperature === 'number' ? effective.temperature : null,
         maxNewTokens: typeof effective.maxNewTokens === 'number' ? effective.maxNewTokens : null,
+        shortResponses: typeof effective.shortResponses === 'boolean' ? effective.shortResponses : null,
         contextLength: typeof effective.contextLength === 'number' ? effective.contextLength : null,
         source: effective.source ?? 'local',
       }
-    : { temperature: localTemperature, maxNewTokens: localMaxNewTokens, contextLength: localContext, source: 'local' };
+    : {
+        temperature: localTemperature,
+        maxNewTokens: localMaxNewTokens,
+        shortResponses: localShortResponses,
+        contextLength: localContext,
+        source: 'local',
+      };
   return {
     ok: true,
     syncGenerationSettings: Boolean(settings.syncGenerationSettings),
     temperature: localTemperature,
     maxNewTokens: localMaxNewTokens,
+    shortResponses: localShortResponses,
     effective: resolved,
   };
 }
@@ -318,6 +347,7 @@ function recordEffectiveFromResult(result, channel, onEffective) {
     channel,
     temperature: generation.temperature,
     maxNewTokens: generation.maxNewTokens,
+    shortResponses: typeof generation.shortResponses === 'boolean' ? generation.shortResponses : null,
     contextLength: generation.contextLength,
     profile: generation.profile ?? null,
     sources: generation.sources ?? null,
@@ -412,7 +442,23 @@ export function createOpenAiServer({
           sendApiError(res, 503, 'Settings updates are not available.', { code: 'SETTINGS_UNAVAILABLE' });
           return;
         }
+        const previousShortResponses = current.shortResponses === true;
         const next = updateSettings(patch);
+        const shortResponsesChanged =
+          typeof patch.shortResponses === 'boolean' && next.shortResponses !== previousShortResponses;
+        if (shortResponsesChanged && typeof syncGenerationSettings === 'function') {
+          try {
+            await syncGenerationSettings({ shortResponses: next.shortResponses === true });
+            onLog('info', `Response length synced to JanitorAI: ${next.shortResponses ? 'Shorter' : 'Standard'}.`);
+          } catch (err) {
+            const message = err?.message || String(err);
+            if (/not signed in/i.test(message)) {
+              onLog('info', `Response length saved locally; JanitorAI sync skipped: ${message}`);
+            } else {
+              onLog('warn', `Response length saved, but JanitorAI sync failed: ${message}`);
+            }
+          }
+        }
         onLog('info', `App settings updated from SillyTavern: ${describeAppSettings(next)}.`);
         onConsole({
           kind: 'settings',
@@ -422,6 +468,7 @@ export function createOpenAiServer({
             { label: 'New chat per prompt', value: next.sendNewChat !== false ? 'On' : 'Off' },
             { label: 'Whole SillyTavern prompt', value: next.sendWholePrompt === true ? 'On' : 'Off' },
             { label: 'Switch window to new chat', value: next.redirectToNewChat !== false ? 'On' : 'Off' },
+            { label: 'Response length', value: next.shortResponses === true ? 'Shorter' : 'Standard' },
           ],
         });
         sendJson(res, 200, appSettingsPayload(next));
@@ -444,10 +491,17 @@ export function createOpenAiServer({
           return;
         }
         const body = await readJsonBody(req);
+        if (body.shortResponses !== undefined && typeof body.shortResponses !== 'boolean') {
+          sendApiError(res, 400, '`shortResponses` must be true or false.', { code: 'INVALID_SETTINGS' });
+          return;
+        }
         const temperature = typeof body.temperature === 'number' && Number.isFinite(body.temperature) ? body.temperature : undefined;
         const maxTokens = typeof body.maxTokens === 'number' && Number.isInteger(body.maxTokens) ? body.maxTokens : undefined;
-        if (temperature === undefined && maxTokens === undefined) {
-          sendApiError(res, 400, 'Provide a numeric temperature or a whole-number maxTokens.', { code: 'INVALID_SETTINGS' });
+        const shortResponses = typeof body.shortResponses === 'boolean' ? body.shortResponses : undefined;
+        if (temperature === undefined && maxTokens === undefined && shortResponses === undefined) {
+          sendApiError(res, 400, 'Provide a numeric temperature, a whole-number maxTokens, or a boolean shortResponses.', {
+            code: 'INVALID_SETTINGS',
+          });
           return;
         }
         if (temperature !== undefined && (temperature < 0 || temperature > 2)) {
@@ -464,10 +518,12 @@ export function createOpenAiServer({
         }
         const next = updateSettings({
           syncGenerationSettings: true,
+          ...(shortResponses !== undefined ? { shortResponses } : {}),
           janitorConfig: {
             generation_settings: {
               ...(temperature !== undefined ? { temperature } : {}),
               ...(maxTokens !== undefined ? { max_new_token: maxTokens } : {}),
+              ...(shortResponses !== undefined ? { enable_short_responses: shortResponses } : {}),
             },
           },
         });
@@ -477,9 +533,21 @@ export function createOpenAiServer({
         let via = null;
         if (typeof syncGenerationSettings === 'function') {
           try {
-            const result = await syncGenerationSettings({ temperature, maxTokens });
+            const syncArgs = {};
+            if (temperature !== undefined) syncArgs.temperature = temperature;
+            if (maxTokens !== undefined) syncArgs.maxTokens = maxTokens;
+            if (shortResponses !== undefined) syncArgs.shortResponses = shortResponses;
+            const result = await syncGenerationSettings(syncArgs);
             if (result?.effective) {
-              effective = { ...result.effective, source: 'janitorai' };
+              const syncedEffective = result.effective;
+              effective = {
+                ...syncedEffective,
+                shortResponses:
+                  typeof syncedEffective.shortResponses === 'boolean'
+                    ? syncedEffective.shortResponses
+                    : shortResponses ?? next.shortResponses === true,
+                source: 'janitorai',
+              };
               synced = true;
               via = result.via ?? null;
             }
@@ -490,7 +558,7 @@ export function createOpenAiServer({
               title: 'Generation settings sync failed',
               error: err.message,
               details: [
-                { label: 'SillyTavern requested', value: formatRequested(temperature, maxTokens) },
+                { label: 'SillyTavern requested', value: formatRequested(temperature, maxTokens, shortResponses) },
                 { label: 'Saved in JaniTavern', value: formatEffective(generationSettingsPayload(next).effective) },
                 {
                   label: 'Effect',
@@ -518,6 +586,11 @@ export function createOpenAiServer({
           effective = {
             temperature: temperature ?? (typeof saved.temperature === 'number' ? saved.temperature : null),
             maxNewTokens: maxTokens ?? (typeof saved.max_new_token === 'number' ? saved.max_new_token : null),
+            shortResponses:
+              shortResponses ??
+              (typeof next.shortResponses === 'boolean'
+                ? next.shortResponses
+                : saved.enable_short_responses === true),
             contextLength: typeof saved.context_length === 'number' ? saved.context_length : null,
             source: 'local',
           };
@@ -531,7 +604,7 @@ export function createOpenAiServer({
           tone: synced ? 'ok' : 'neutral',
           title: synced ? 'Generation settings synced to JanitorAI' : 'Generation settings saved locally',
           details: [
-            { label: 'SillyTavern requested', value: formatRequested(temperature, maxTokens) },
+            { label: 'SillyTavern requested', value: formatRequested(temperature, maxTokens, shortResponses) },
             { label: synced ? 'JanitorAI effective' : 'JaniTavern effective', value: formatEffective(effective) },
             {
               label: synced ? 'Applied via' : 'Note',
@@ -932,6 +1005,12 @@ async function handleHelper(req, res, { runHelper, queue, onLog, onConsole, onEf
           ? [
               { label: 'Effective temperature', value: formatSetting(generation.temperature) },
               { label: 'Effective max tokens', value: formatSetting(generation.maxNewTokens) },
+              {
+                label: 'Effective response length',
+                value: formatResponseLength(
+                  typeof generation.shortResponses === 'boolean' ? generation.shortResponses : null,
+                ),
+              },
               { label: 'Context limit', value: formatSetting(generation.contextLength) },
               { label: 'Settings source', value: 'Open JanitorAI page at generation time' },
             ]
@@ -939,14 +1018,25 @@ async function handleHelper(req, res, { runHelper, queue, onLog, onConsole, onEf
         { label: 'Keep', value: 'Clicked; result read from the JanitorAI composer' },
       ],
     });
-    if (generation && (generation.temperature != null || generation.maxNewTokens != null)) {
+    if (
+      generation &&
+      (generation.temperature != null ||
+        generation.maxNewTokens != null ||
+        typeof generation.shortResponses === 'boolean')
+    ) {
       onEffective({
         channel: 'helper',
         temperature: generation.temperature,
         maxNewTokens: generation.maxNewTokens,
+        shortResponses: typeof generation.shortResponses === 'boolean' ? generation.shortResponses : null,
         contextLength: generation.contextLength,
         profile: null,
-        sources: { temperature: 'janitorai-page', maxNewTokens: 'janitorai-page', contextLength: 'janitorai-page' },
+        sources: {
+          temperature: 'janitorai-page',
+          maxNewTokens: 'janitorai-page',
+          shortResponses: 'janitorai-page',
+          contextLength: 'janitorai-page',
+        },
         requestOverrides: null,
       });
     }
@@ -960,6 +1050,7 @@ async function handleHelper(req, res, { runHelper, queue, onLog, onConsole, onEf
         ? {
             temperature: generation.temperature ?? null,
             maxNewTokens: generation.maxNewTokens ?? null,
+            shortResponses: typeof generation.shortResponses === 'boolean' ? generation.shortResponses : null,
             contextLength: generation.contextLength ?? null,
           }
         : null,
@@ -998,6 +1089,7 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
   }
   const settings = getSettings();
   const sendWholePrompt = settings.sendWholePrompt === true;
+  const shortResponses = typeof settings.shortResponses === 'boolean' ? settings.shortResponses : undefined;
   const sendInOpenChat = settings.sendNewChat === false;
   const regenerate = sendInOpenChat && consumeRegenerateArm(openChatState);
   const continueReply = sendInOpenChat && !regenerate && consumeContinueArm(openChatState);
@@ -1073,7 +1165,7 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
       { label: 'Model', value: model },
       { label: 'Response mode', value: stream ? 'streamed' : 'complete' },
       { label: 'Messages in request', value: summarizeRoles(body.messages) },
-      { label: 'Requested settings', value: formatRequested(overrides.temperature, overrides.maxNewTokens) },
+      { label: 'Requested settings', value: formatRequested(overrides.temperature, overrides.maxNewTokens, shortResponses) },
     ],
   });
 

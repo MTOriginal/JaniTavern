@@ -34,7 +34,8 @@ One column, top to bottom, in the order the user needs:
    Each row is a real state with a square marker, not an estimate.
 4. **Endpoint.** The URL SillyTavern uses, the LAN addresses when enabled, and a
    one-line summary of the saved Settings (port, API key state, LAN state, chat
-   mode, prompt mode). Configuration inputs live in the Settings dialog.
+   mode, prompt mode, response length). Configuration inputs live in the
+   Settings dialog.
 5. **Console.** Prompt and reply transcripts, helper requests and results,
    settings sync attempts, errors, and effective JanitorAI generation values.
    Each prompt also records which chat mode handled it and whether it sent the

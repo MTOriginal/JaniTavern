@@ -33,20 +33,28 @@ test('Settings keep new-chat and page-switch behavior on by default, keep whole-
     assert.equal(DEFAULT_SETTINGS.sendNewChat, true);
     assert.equal(DEFAULT_SETTINGS.sendWholePrompt, false);
     assert.equal(DEFAULT_SETTINGS.redirectToNewChat, true);
+    assert.equal(DEFAULT_SETTINGS.shortResponses, false);
     assert.equal(store.get().sendNewChat, true);
     assert.equal(store.get().sendWholePrompt, false);
     assert.equal(store.get().redirectToNewChat, true);
+    assert.equal(store.get().shortResponses, false);
+    assert.equal(store.get().janitorConfig.generation_settings.enable_short_responses, false);
 
-    store.update({ sendNewChat: false, sendWholePrompt: true, redirectToNewChat: false });
+    store.update({ sendNewChat: false, sendWholePrompt: true, redirectToNewChat: false, shortResponses: true });
     const reloaded = new SettingsStore(file);
     assert.equal(reloaded.get().sendNewChat, false);
     assert.equal(reloaded.get().sendWholePrompt, true);
     assert.equal(reloaded.get().redirectToNewChat, false);
+    assert.equal(reloaded.get().shortResponses, true);
+    assert.equal(reloaded.get().janitorConfig.generation_settings.enable_short_responses, true);
 
-    reloaded.update({ redirectToNewChat: true, sendWholePrompt: false });
-    assert.equal(new SettingsStore(file).get().sendNewChat, false);
-    assert.equal(new SettingsStore(file).get().sendWholePrompt, false);
-    assert.equal(new SettingsStore(file).get().redirectToNewChat, true);
+    reloaded.update({ redirectToNewChat: true, sendWholePrompt: false, shortResponses: false });
+    const saved = new SettingsStore(file).get();
+    assert.equal(saved.sendNewChat, false);
+    assert.equal(saved.sendWholePrompt, false);
+    assert.equal(saved.redirectToNewChat, true);
+    assert.equal(saved.shortResponses, false);
+    assert.equal(saved.janitorConfig.generation_settings.enable_short_responses, false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -58,6 +66,7 @@ test('sanitizeSettingsPatch accepts only valid chat behavior booleans', () => {
       sendNewChat: false,
       sendWholePrompt: true,
       redirectToNewChat: false,
+      shortResponses: true,
       port: 8080,
       allowLan: true,
       syncGenerationSettings: true,
@@ -72,10 +81,11 @@ test('sanitizeSettingsPatch accepts only valid chat behavior booleans', () => {
       sendNewChat: false,
       sendWholePrompt: true,
       redirectToNewChat: false,
+      shortResponses: true,
     },
   );
   assert.deepEqual(
-    sanitizeSettingsPatch({ sendNewChat: 'no', sendWholePrompt: 1, redirectToNewChat: 0, port: 80 }),
+    sanitizeSettingsPatch({ sendNewChat: 'no', sendWholePrompt: 1, redirectToNewChat: 0, shortResponses: 'yes', port: 80 }),
     {},
   );
   assert.deepEqual(sanitizeSettingsPatch(null), {});

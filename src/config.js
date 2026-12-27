@@ -10,6 +10,7 @@ export const DEFAULT_SETTINGS = {
   sendNewChat: true,
   sendWholePrompt: false,
   redirectToNewChat: true,
+  shortResponses: false,
   janitorConfig: JANITOR_DEFAULT_CONFIG,
 };
 
@@ -29,6 +30,8 @@ function mergeSettings(base, patch) {
       ...clone(patch?.janitorConfig?.generation_settings ?? {}),
     },
   };
+  out.shortResponses = out.shortResponses === true;
+  out.janitorConfig.generation_settings.enable_short_responses = out.shortResponses;
   return out;
 }
 
@@ -42,6 +45,7 @@ export function sanitizeSettingsPatch(patch) {
   if (typeof patch.sendNewChat === 'boolean') out.sendNewChat = patch.sendNewChat;
   if (typeof patch.sendWholePrompt === 'boolean') out.sendWholePrompt = patch.sendWholePrompt;
   if (typeof patch.redirectToNewChat === 'boolean') out.redirectToNewChat = patch.redirectToNewChat;
+  if (typeof patch.shortResponses === 'boolean') out.shortResponses = patch.shortResponses;
   return out;
 }
 

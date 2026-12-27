@@ -94,6 +94,33 @@ test('collectTranscriptMessages orders oldest-first and folds continuations', ()
   assert.equal(transcript[2].personaId, 'persona-1');
 });
 
+test('collectTranscriptMessages keeps the newest bot reply even when JanitorAI has not marked it main yet', () => {
+  const view = {
+    chat: { id: 'chat-5', character_id: 'char-1', persona_id: 'persona-1' },
+    character: { id: 'char-1', name: 'Mira' },
+    personas: [{ id: 'persona-1', name: 'Nino' }],
+    chatMessages: [
+      { id: 5, is_bot: true, is_main: false, message: 'Latest reply', metadata: {} },
+      { id: 4, is_bot: false, is_main: true, message: 'Second prompt', metadata: {} },
+      { id: 3, is_bot: true, is_main: true, message: 'First reply', metadata: {} },
+      { id: 2, is_bot: false, is_main: true, message: 'First prompt', metadata: {} },
+      { id: 1, is_bot: true, is_main: true, message: 'Greeting', metadata: {} },
+    ],
+  };
+  const transcript = collectTranscriptMessages(view);
+  assert.deepEqual(
+    transcript.map(({ role, text }) => ({ role, text })),
+    [
+      { role: 'assistant', text: 'Greeting' },
+      { role: 'user', text: 'First prompt' },
+      { role: 'assistant', text: 'First reply' },
+      { role: 'user', text: 'Second prompt' },
+      { role: 'assistant', text: 'Latest reply' },
+    ],
+  );
+  assert.equal(buildChatExport(view, { chatId: 'chat-5' }).messageCount, 5);
+});
+
 test('HTML export round-trips message text through parsing and converts to SillyTavern JSON', () => {
   const view = sampleView();
   const html = buildChatHtml(view, { chatId: 'chat-42', exportedAt: new Date('2026-12-27T12:00:00Z') });

@@ -142,6 +142,15 @@
             <label for="redirect-new-chat">Switch the JanitorAI window to each new chat</label>
           </div>
           <p class="hint check-hint" id="redirect-new-chat-hint">Only applies when every prompt starts a new chat. Off, replies are still saved to new chats, but the JanitorAI window stays on the chat that is open.</p>
+
+          <div class="field" id="response-length-field">
+            <label for="response-length">Response length</label>
+            <select id="response-length" name="shortResponses" aria-describedby="response-length-hint">
+              <option value="false">Standard</option>
+              <option value="true">Shorter</option>
+            </select>
+            <p class="hint" id="response-length-hint">Matches JanitorAI's Provider response length setting. Standard uses normal replies. Shorter asks JanitorAI for shorter replies.</p>
+          </div>
         </fieldset>
 
         <fieldset class="settings-group">

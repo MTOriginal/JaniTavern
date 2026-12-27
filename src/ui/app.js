@@ -33,6 +33,7 @@ const els = {
   redirectNewChat: document.getElementById('redirect-new-chat'),
   redirectCheck: document.getElementById('redirect-check'),
   redirectNewChatHint: document.getElementById('redirect-new-chat-hint'),
+  responseLength: document.getElementById('response-length'),
   port: document.getElementById('port'),
   apiKey: document.getElementById('api-key'),
   allowLan: document.getElementById('allow-lan'),
@@ -76,6 +77,10 @@ const KIND_LABELS = {
 
 function formatNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : 'not set';
+}
+
+function formatResponseLength(value) {
+  return typeof value === 'boolean' ? (value ? 'Shorter' : 'Standard') : 'not set';
 }
 
 function setMarker(el, tone) {
@@ -142,16 +147,16 @@ function renderGeneration(state) {
   if (!state.account.signedIn) {
     setMarker(els.accountGenerationMarker, null);
     els.accountGenerationTitle.textContent = 'JanitorAI account settings';
-    els.accountGenerationDetail.textContent = 'Sign in to JanitorAI to read its effective temperature and max tokens.';
-  } else if (account.temperature == null && account.maxNewTokens == null) {
+    els.accountGenerationDetail.textContent = 'Sign in to JanitorAI to read its effective temperature, max tokens, and response length.';
+  } else if (account.temperature == null && account.maxNewTokens == null && typeof account.shortResponses !== 'boolean') {
     setMarker(els.accountGenerationMarker, account.error ? 'warn' : null);
     els.accountGenerationTitle.textContent = 'Checking JanitorAI account settings';
     els.accountGenerationDetail.textContent = account.error
       ? `Could not read JanitorAI settings: ${account.error}`
-      : 'Reading temperature and max tokens from your JanitorAI profile.';
+      : 'Reading temperature, max tokens, and response length from your JanitorAI profile.';
   } else {
     setMarker(els.accountGenerationMarker, account.error ? 'warn' : 'ok');
-    els.accountGenerationTitle.textContent = `JanitorAI account: temperature ${formatNumber(account.temperature)}, max tokens ${formatNumber(account.maxNewTokens)}`;
+    els.accountGenerationTitle.textContent = `JanitorAI account: temperature ${formatNumber(account.temperature)}, max tokens ${formatNumber(account.maxNewTokens)}, response length ${formatResponseLength(account.shortResponses)}`;
     const readAt = account.checkedAt ? ` at ${formatTime(account.checkedAt)}` : '';
     const tail = account.error ? ` Last refresh failed: ${account.error}` : '';
     const plan = account.plan ?? state.account.plan;
@@ -167,12 +172,12 @@ function renderGeneration(state) {
 
   if (generation.syncEnabled) {
     setMarker(els.localGenerationMarker, 'ok');
-    els.localGenerationTitle.textContent = `SillyTavern sync: temperature ${formatNumber(local.temperature)}, max tokens ${formatNumber(local.maxNewTokens)}`;
-    els.localGenerationDetail.textContent = 'The extension writes these values to JanitorAI, and each SillyTavern request can override them with its own temperature and max_tokens.';
+    els.localGenerationTitle.textContent = `SillyTavern sync: temperature ${formatNumber(local.temperature)}, max tokens ${formatNumber(local.maxNewTokens)}, response length ${formatResponseLength(local.shortResponses)}`;
+    els.localGenerationDetail.textContent = 'The extension writes temperature and max tokens to JanitorAI, and each SillyTavern request can override them with its own temperature and max_tokens. Response length is set in Settings and synced to JanitorAI.';
   } else {
     setMarker(els.localGenerationMarker, null);
-    els.localGenerationTitle.textContent = 'SillyTavern sync: off';
-    els.localGenerationDetail.textContent = 'Temperature and max token overrides from SillyTavern requests are off. Change values in Extensions -> JaniTavern Extra to turn sync on.';
+    els.localGenerationTitle.textContent = `SillyTavern sync: off · response length ${formatResponseLength(local.shortResponses)}`;
+    els.localGenerationDetail.textContent = 'Temperature and max token overrides from SillyTavern requests are off. Response length is set in Settings and synced to JanitorAI. Change values in Extensions -> JaniTavern Extra to turn sync on.';
   }
 }
 
@@ -209,7 +214,8 @@ function renderSettingsSummary(state) {
       ? 'New chat, window stays'
       : 'New chat, window switches';
   const prompt = settings.sendWholePrompt ? 'whole prompt' : 'latest message';
-  els.settingsSummary.textContent = `Port ${settings.port ?? server.port} · ${key} · ${lan} · ${mode} · ${prompt}`;
+  const responseLength = formatResponseLength(settings.shortResponses);
+  els.settingsSummary.textContent = `Port ${settings.port ?? server.port} · ${key} · ${lan} · ${mode} · ${prompt} · response length ${responseLength}`;
 }
 
 function renderServer(state) {
@@ -252,6 +258,7 @@ function syncSettingsForm(state, force = false) {
   els.sendNewChat.checked = state.settings.sendNewChat !== false;
   els.sendWholePrompt.checked = state.settings.sendWholePrompt === true;
   els.redirectNewChat.checked = state.settings.redirectToNewChat !== false;
+  els.responseLength.value = state.settings.shortResponses === true ? 'true' : 'false';
   formLoaded = true;
   if (!formDirty) els.port.removeAttribute('aria-invalid');
   updateRedirectAvailability();
@@ -499,6 +506,7 @@ els.form.addEventListener('submit', async (event) => {
     sendNewChat: els.sendNewChat.checked,
     sendWholePrompt: els.sendWholePrompt.checked,
     redirectToNewChat: els.redirectNewChat.checked,
+    shortResponses: els.responseLength.value === 'true',
   };
   saving = true;
   els.saveSettings.disabled = true;

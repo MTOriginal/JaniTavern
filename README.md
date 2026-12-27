@@ -6,9 +6,9 @@
 
 A Windows desktop bridge that connects [SillyTavern](https://github.com/SillyTavern/SillyTavern) to [JanitorAI](https://janitorai.com).
 
-JaniTavern runs an OpenAI-compatible endpoint on `http://127.0.0.1:7777/v1`. SillyTavern uses it as a **Custom (OpenAI-compatible)** chat completion source. By default, for every request, JaniTavern takes the newest user message, starts a fresh chat with the JanitorAI bot whose chat you have open, returns the reply to SillyTavern in OpenAI format, and saves the reply in the new chat. In **Settings**, you can instead send each prompt in the JanitorAI chat that is already open, keep new chats without moving the JanitorAI window to them, or turn on **Send SillyTavern Whole Prompt** to send the full prompt and messages from SillyTavern instead of only the newest user message.
+JaniTavern runs an OpenAI-compatible endpoint on `http://127.0.0.1:7777/v1`. SillyTavern uses it as a **Custom (OpenAI-compatible)** chat completion source. By default, for every request, JaniTavern takes the newest user message, starts a fresh chat with the JanitorAI bot whose chat you have open, returns the reply to SillyTavern in OpenAI format, and saves the reply in the new chat. In **Settings**, you can instead send each prompt in the JanitorAI chat that is already open, keep new chats without moving the JanitorAI window to them, turn on **Send SillyTavern Whole Prompt** to send the full prompt and messages from SillyTavern instead of only the newest user message, or set **Response length** to **Standard** or **Shorter** to match JanitorAI's Provider setting.
 
-It also embeds a JanitorAI window so sign-in, cookies, and the active character chat are handled on your own machine. No JanitorAI credentials are stored in the repository or sent anywhere except JanitorAI.
+It also embeds a JanitorAI window so sign-in, cookies, and the active character chat are handled on your own machine. Links and buttons in that window that would open a new tab or browser window navigate the same JanitorAI window instead, so the active chat target and **Open New Chat** tracking stay in sync. No JanitorAI credentials are stored in the repository or sent anywhere except JanitorAI.
 
 Made by [MTOriginal](https://github.com/MTOriginal).
 
@@ -44,7 +44,7 @@ npm start
 2. In the JanitorAI window, complete the Cloudflare check and sign in to your account if needed.
 3. Open any character chat. JaniTavern uses that chat's bot as the active target. By default, each SillyTavern prompt starts a **brand-new** chat with that bot, and the JanitorAI window switches to that new chat after the reply is saved.
 4. Leave the JanitorAI window open. If you close it, click **Open JanitorAI** in the control panel to reopen it.
-5. Click **Settings** to change chat behavior: turn off **Start a new JanitorAI chat for every prompt** to send prompts through the open chat instead, turn off **Switch the JanitorAI window to each new chat** to save replies to new chats while leaving the JanitorAI window where it is, or turn on **Send SillyTavern Whole Prompt** to send all messages SillyTavern builds (main prompt, world info, persona, character fields, scenario, examples, history, and instructions) instead of only the latest user message.
+5. Click **Settings** to change chat behavior: turn off **Start a new JanitorAI chat for every prompt** to send prompts through the open chat instead, turn off **Switch the JanitorAI window to each new chat** to save replies to new chats while leaving the JanitorAI window where it is, turn on **Send SillyTavern Whole Prompt** to send all messages SillyTavern builds (main prompt, world info, persona, character fields, scenario, examples, history, and instructions) instead of only the latest user message, or choose **Response length** (**Standard** or **Shorter**).
 
 In SillyTavern:
 
@@ -79,7 +79,7 @@ When **Start a new JanitorAI chat for every prompt** is off, JaniTavern does not
 6. It watches the page while JanitorAI generates, following either the new bot reply, the newly generated alternative, or the appended continuation as its text streams in and checking for the stop button, errors, and navigation to another chat.
 7. As the reply streams, JaniTavern forwards the visible text to SillyTavern in real time in OpenAI format, holding back reasoning blocks and partial thinking tags. When JanitorAI finishes, it returns any remaining visible text and the finish event. The reply is already saved in the open chat by the JanitorAI page itself.
 
-Open-chat mode uses the live JanitorAI page settings for generation. Temperature and max tokens sent by SillyTavern are shown in the Console but are not applied to the page request; use **Apply temperature and max tokens from each SillyTavern request** with the companion extension's generation sync to change the account/page values. Long replies are allowed to run for up to 30 minutes before JaniTavern gives up. The **Switch the JanitorAI window to each new chat** option does not apply in this mode, and the JanitorAI window must be open on a signed-in character chat.
+Open-chat mode uses the live JanitorAI page settings for generation. Temperature and max tokens sent by SillyTavern are shown in the Console but are not applied to the page request; use **Apply temperature and max tokens from each SillyTavern request** with the companion extension's generation sync to change the account/page values. **Response length** is set by JaniTavern's own setting (synced to the JanitorAI account and page), not by SillyTavern's request. Long replies are allowed to run for up to 30 minutes before JaniTavern gives up. The **Switch the JanitorAI window to each new chat** option does not apply in this mode, and the JanitorAI window must be open on a signed-in character chat.
 
 ### Context limit
 
@@ -101,15 +101,18 @@ The companion extension, [JaniTavern Extra](https://github.com/MTOriginal/JaniTa
 
 If the account update fails, the endpoint returns HTTP 502 with code `JANITOR_SYNC_FAILED`. Normal chat requests through JaniTavern still carry the saved values directly; page helpers keep using the account values until a sync succeeds. Use **Sync now** in the extension to retry.
 
+**Response length** is a JaniTavern boolean setting (`shortResponses`, default `false`) rather than a per-request SillyTavern override. **Standard** (`false`) uses normal replies and **Shorter** (`true`) asks JanitorAI for shorter replies. It mirrors JanitorAI's `generation_settings.enable_short_responses` and is sent on new-chat requests even when request-based temperature/max-token overrides are off. Choose it in JaniTavern's **Settings** or in JaniTavern Extra's **JaniTavern settings** group. Changing it in Settings triggers a background sync to the signed-in JanitorAI account, and `POST /jani/app-settings` syncs `shortResponses` changes as well, logging a failure without undoing the saved local value. `GET` and `POST /jani/generation-settings` also expose and accept an optional boolean `shortResponses`, and `GET` includes `shortResponses` and effective response length.
+
 ### Settings from JaniTavern Extra
 
-The companion extension's **JaniTavern settings** group reads and updates the running app's **Chat behavior** settings through `GET` and `POST /jani/app-settings`:
+The companion extension's **JaniTavern settings** group reads and updates the running app's **Chat behavior** and **Response length** settings through `GET` and `POST /jani/app-settings`:
 
 - **Start a new JanitorAI chat for every prompt** (`sendNewChat`)
 - **Send SillyTavern Whole Prompt** (`sendWholePrompt`)
 - **Switch the JanitorAI window to each new chat** (`redirectToNewChat`)
+- **Response length** (`shortResponses`: **Standard** or **Shorter**)
 
-Changes are validated, saved to `settings.json` immediately, logged in the Console, and broadcast to JaniTavern's Settings dialog and status summary. Connection settings (`port`, `apiKey`, `allowLan`) and the request temperature/max-token override toggle (`syncGenerationSettings`) stay in JaniTavern's own Settings and are rejected by the endpoint with HTTP 400 and code `PROTECTED_SETTING`. The endpoint uses the same access checks as the other `/jani/*` endpoints: requests from another device need LAN mode on (HTTP 403 `LOCAL_ONLY` otherwise) and the API key when set (HTTP 401 `invalid_api_key`).
+Changes are validated, saved to `settings.json` immediately, logged in the Console, and broadcast to JaniTavern's Settings dialog and status summary. A changed `shortResponses` value is also synced to the JanitorAI account; if that sync fails, the local setting still saves and is returned successfully, with a warning in the Console. Connection settings (`port`, `apiKey`, `allowLan`) and the request temperature/max-token override toggle (`syncGenerationSettings`) stay in JaniTavern's own Settings and are rejected by the endpoint with HTTP 400 and code `PROTECTED_SETTING`. The endpoint uses the same access checks as the other `/jani/*` endpoints: requests from another device need LAN mode on (HTTP 403 `LOCAL_ONLY` otherwise) and the API key when set (HTTP 401 `invalid_api_key`).
 
 ### JTavern menu and prompt helpers
 
@@ -130,17 +133,17 @@ For the **Enhance** and **Write** helpers, JaniTavern drives the real JanitorAI 
 3. Waits for the review state, clicks **Keep**, and reads the kept text from the composer.
 4. Returns the kept text to SillyTavern, which places it in the message box only if the box did not change while the helper was running.
 
-Each menu entry can be hidden under **Extensions -> JaniTavern Extra**. The helpers use JanitorAI's own persona and chat context, do not call SillyTavern's prompt generator, and do not add messages to the SillyTavern chat. **Open New Chat** and **Import Current Chat** work in new-chat or open-chat mode, require a single SillyTavern character (not a group), and need JanitorAI open on a signed-in character chat. **Import Current Chat** exports the chat that is open in the JanitorAI window and uses the messages that JanitorAI lists for it; non-selected reply alternatives are skipped and continuation chunks are folded into their reply. With the default **Switch the JanitorAI window to each new chat** behavior, **Write** sees the latest response in the new chat instead of only the bot's opening message. If the JanitorAI window stays on the open chat, helpers use whatever conversation is currently open there. If a helper times out or fails, JaniTavern discards the helper result when possible and restores the original JanitorAI composer text. The JanitorAI window must be open on a signed-in character chat. **Swipe**, **Continue**, and **Live Edit** additionally require open-chat mode (**Start a new JanitorAI chat for every prompt** off) and SillyTavern's chat completion to point at JaniTavern.
+Each menu entry can be hidden under **Extensions -> JaniTavern Extra**. The helpers use JanitorAI's own persona and chat context, do not call SillyTavern's prompt generator, and do not add messages to the SillyTavern chat. **Open New Chat** and **Import Current Chat** work in new-chat or open-chat mode, require a single SillyTavern character (not a group), and need JanitorAI open on a signed-in character chat. **Import Current Chat** exports the chat that is open in the JanitorAI window and uses the messages that JanitorAI lists for it, including the most recent reply; non-selected reply alternatives are skipped and continuation chunks are folded into their reply, so the imported message count matches what JanitorAI displays. With the default **Switch the JanitorAI window to each new chat** behavior, **Write** sees the latest response in the new chat instead of only the bot's opening message. If the JanitorAI window stays on the open chat, helpers use whatever conversation is currently open there. If a helper times out or fails, JaniTavern discards the helper result when possible and restores the original JanitorAI composer text. The JanitorAI window must be open on a signed-in character chat. **Swipe**, **Continue**, and **Live Edit** additionally require open-chat mode (**Start a new JanitorAI chat for every prompt** off) and SillyTavern's chat completion to point at JaniTavern.
 
 ## Control panel
 
 - **Connection**: shows the signed-in JanitorAI username/handle and plan, the active JanitorAI chat target, and buttons to open JanitorAI or clear the saved session.
-- **Generation**: shows JanitorAI's account temperature and max response tokens, the real account context limit, and whether SillyTavern sync is on.
+- **Generation**: shows JanitorAI's account temperature, max response tokens, response length, the real account context limit, and whether SillyTavern sync is on.
 - **Endpoint**: shows the Base URL for SillyTavern, LAN addresses when enabled, and a summary of the saved Settings.
 - **Settings**: the **Settings** button in the header opens a dialog with two groups:
-  - **Chat behavior**: **Start a new JanitorAI chat for every prompt** (on by default), **Send SillyTavern Whole Prompt** (off by default; sends every message SillyTavern puts in its request as one prompt instead of only the newest user message, in both new-chat and open-chat modes), and **Switch the JanitorAI window to each new chat** (on by default). The switch option is disabled while new-chat mode is off; its saved value is kept for when new-chat mode is turned back on. These three settings can also be read and changed from the **JaniTavern settings** group in JaniTavern Extra.
+  - **Chat behavior**: **Start a new JanitorAI chat for every prompt** (on by default), **Send SillyTavern Whole Prompt** (off by default; sends every message SillyTavern puts in its request as one prompt instead of only the newest user message, in both new-chat and open-chat modes), **Switch the JanitorAI window to each new chat** (on by default), and **Response length** (**Standard** by default, or **Shorter** to match JanitorAI's Provider response length setting). The switch option is disabled while new-chat mode is off; its saved value is kept for when new-chat mode is turned back on. These four settings can also be read and changed from the **JaniTavern settings** group in JaniTavern Extra.
   - **Connection**: change the port (1024–65535), set an optional API key, allow LAN connections, and toggle request-based temperature/max-token overrides. Changes apply after **Save settings** and briefly restart the server when the port or LAN binding changes.
-- **Console**: in-memory session log of prompts, replies, helper requests/results, new-chat and chat-export actions, settings sync attempts and errors, and effective temperature, max tokens, and context limit for each reply or helper result, including where each value came from. Each request shows whether it used a new chat or the open JanitorAI chat, whether it sent a prompt, performed an explicitly armed swipe or continuation in the open chat, or saved a Live Edit back to JanitorAI, and whether it sent the latest message or the whole SillyTavern prompt. Entries are capped at 80 and redacted before storage: bearer/basic credentials, JWT-shaped tokens, API-key-shaped strings, and named secrets such as `authorization`, `cookie`, `apiKey`, `openAIKey`, and `reverseProxyKey` are replaced with `[redacted]`. **Copy all** copies a readable transcript; **Clear** empties the list.
+- **Console**: in-memory session log of prompts, replies, helper requests/results, new-chat and chat-export actions, settings sync attempts and errors, and effective temperature, max tokens, response length, and context limit for each reply or helper result, including where each value came from. Each request shows whether it used a new chat or the open JanitorAI chat, whether it sent a prompt, performed an explicitly armed swipe or continuation in the open chat, or saved a Live Edit back to JanitorAI, and whether it sent the latest message or the whole SillyTavern prompt. Entries are capped at 80 and redacted before storage: bearer/basic credentials, JWT-shaped tokens, API-key-shaped strings, and named secrets such as `authorization`, `cookie`, `apiKey`, `openAIKey`, and `reverseProxyKey` are replaced with `[redacted]`. **Copy all** copies a readable transcript; **Clear** empties the list.
 - **Activity**: a short live event log.
 
 ### Using JaniTavern from a phone or another computer
@@ -155,7 +158,7 @@ Enabling LAN mode exposes the endpoint to everyone on your network. Set an API k
 
 JaniTavern stores its data in `%APPDATA%\JaniTavern`:
 
-- `settings.json`: control panel settings (port, API key, LAN mode, generation sync, new-chat mode, whole-prompt mode, and window-switch behavior).
+- `settings.json`: control panel settings (port, API key, LAN mode, generation sync, new-chat mode, whole-prompt mode, window-switch behavior, and response length).
 - Electron session storage under `Partitions/` and related folders: the JanitorAI sign-in session for the persistent `persist:janitorai` partition, so you stay signed in across restarts until you click **Clear session**.
 
 The Console is kept in memory only and is not written to disk. Avoid pasting unrelated secrets into SillyTavern prompts, since prompt text is displayed in the Console.
@@ -175,9 +178,9 @@ Outputs are written to `dist/`:
 
 | Command | Output |
 | --- | --- |
-| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.110.exe` |
-| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.110.exe` |
-| `npm run dist:zip` | `dist/JaniTavern-0.1.110-win-x64.zip` |
+| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.111.exe` |
+| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.111.exe` |
+| `npm run dist:zip` | `dist/JaniTavern-0.1.111-win-x64.zip` |
 
 The version in file names follows `package.json`. The app icon is `src/ui/icon.ico` (Windows/builder/installer) and `src/ui/icon.png` (window and UI favicon).
 

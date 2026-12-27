@@ -53,6 +53,7 @@ let statusScheduled = null;
 const EMPTY_ACCOUNT_GENERATION = {
   temperature: null,
   maxNewTokens: null,
+  shortResponses: null,
   contextLength: null,
   plan: null,
   source: null,
@@ -93,6 +94,7 @@ function localGenerationSettings(settings) {
   return {
     temperature: numberOrNull(generation.temperature),
     maxNewTokens: numberOrNull(generation.max_new_token),
+    shortResponses: settings.shortResponses === true,
   };
 }
 
@@ -129,6 +131,7 @@ function stateSnapshot() {
       sendNewChat: settings.sendNewChat !== false,
       sendWholePrompt: Boolean(settings.sendWholePrompt),
       redirectToNewChat: settings.redirectToNewChat !== false,
+      shortResponses: settings.shortResponses === true,
     },
     generation: {
       syncEnabled: Boolean(settings.syncGenerationSettings),
@@ -154,9 +157,16 @@ function updateAccountGeneration(generation, source = 'janitorai', { forceBroadc
   if (!generation || typeof generation !== 'object') return;
   const plan = account?.plan ?? null;
   const contextLength = account?.contextLimit ?? numberOrNull(generation.context_length ?? generation.contextLength);
+  const shortResponses =
+    typeof generation.enable_short_responses === 'boolean'
+      ? generation.enable_short_responses
+      : typeof generation.shortResponses === 'boolean'
+        ? generation.shortResponses
+        : null;
   const next = {
     temperature: numberOrNull(generation.temperature),
     maxNewTokens: numberOrNull(generation.max_new_token ?? generation.maxNewTokens),
+    shortResponses,
     contextLength,
     plan,
     source,
@@ -166,6 +176,7 @@ function updateAccountGeneration(generation, source = 'janitorai', { forceBroadc
   const changed =
     next.temperature !== effectiveAccount.temperature ||
     next.maxNewTokens !== effectiveAccount.maxNewTokens ||
+    next.shortResponses !== effectiveAccount.shortResponses ||
     next.contextLength !== effectiveAccount.contextLength ||
     next.plan !== effectiveAccount.plan ||
     next.source !== effectiveAccount.source ||
@@ -292,6 +303,7 @@ const READ_PAGE_GENERATION_SCRIPT = `(() => {
       ok: true,
       temperature: typeof generation.temperature === 'number' ? generation.temperature : null,
       max_new_token: typeof generation.max_new_token === 'number' ? generation.max_new_token : null,
+      enable_short_responses: typeof generation.enable_short_responses === 'boolean' ? generation.enable_short_responses : false,
       context_length: typeof generation.context_length === 'number' ? generation.context_length : null,
     };
   } catch {
@@ -314,6 +326,7 @@ function liveUpdateGenerationScript(patch) {
         ok: Boolean(accepted),
         temperature: typeof generation.temperature === 'number' ? generation.temperature : null,
         maxNewTokens: typeof generation.max_new_token === 'number' ? generation.max_new_token : null,
+        shortResponses: generation.enable_short_responses === true,
         contextLength: typeof generation.context_length === 'number' ? generation.context_length : null,
       };
     } catch (error) {
@@ -454,10 +467,11 @@ async function refreshEffectiveAccountSettings(force = false) {
   return effectiveRefreshInFlight;
 }
 
-async function syncGenerationSettingsToJanitor({ temperature, maxTokens } = {}) {
+async function syncGenerationSettingsToJanitor({ temperature, maxTokens, shortResponses } = {}) {
   const patch = {};
   if (typeof temperature === 'number' && Number.isFinite(temperature)) patch.temperature = temperature;
   if (typeof maxTokens === 'number' && Number.isInteger(maxTokens)) patch.max_new_token = maxTokens;
+  if (typeof shortResponses === 'boolean') patch.enable_short_responses = shortResponses;
   if (Object.keys(patch).length === 0) return null;
 
   const currentSession = await getAuthSession();
@@ -491,7 +505,15 @@ async function syncGenerationSettingsToJanitor({ temperature, maxTokens } = {}) 
       max_new_token: liveResult.maxNewTokens,
       context_length: liveResult.contextLength,
     };
-    if (!Number.isFinite(effectiveGeneration.temperature) || !Number.isFinite(effectiveGeneration.max_new_token)) {
+    if (typeof liveResult.shortResponses === 'boolean') {
+      effectiveGeneration.enable_short_responses = liveResult.shortResponses;
+    }
+    const liveMatchesPatch =
+      Number.isFinite(effectiveGeneration.temperature) &&
+      Number.isFinite(effectiveGeneration.max_new_token) &&
+      (patch.enable_short_responses === undefined ||
+        effectiveGeneration.enable_short_responses === patch.enable_short_responses);
+    if (!liveMatchesPatch) {
       const apiSettings = await client.getApiSettings().catch(() => null);
       effectiveGeneration = generationFromApiSettings(apiSettings) ?? effectiveGeneration;
     }
@@ -512,6 +534,10 @@ async function syncGenerationSettingsToJanitor({ temperature, maxTokens } = {}) 
     effective: {
       temperature: numberOrNull(effectiveGeneration.temperature),
       maxNewTokens: numberOrNull(effectiveGeneration.max_new_token),
+      shortResponses:
+        typeof effectiveGeneration.enable_short_responses === 'boolean'
+          ? effectiveGeneration.enable_short_responses
+          : effectiveAccount.shortResponses,
       contextLength: effectiveAccount.contextLength,
     },
     via,
@@ -657,6 +683,7 @@ const HELPER_KEEP_SCRIPT = `(async () => {
     generation: generation ? {
       temperature: typeof generation.temperature === 'number' ? generation.temperature : null,
       maxNewTokens: typeof generation.max_new_token === 'number' ? generation.max_new_token : null,
+      shortResponses: generation.enable_short_responses === true,
       contextLength: contextLimit,
     } : null,
   };
@@ -1007,6 +1034,7 @@ function pageChatStatusScript(baseline) {
         generation: generation ? {
           temperature: typeof generation.temperature === 'number' ? generation.temperature : null,
           maxNewTokens: typeof generation.max_new_token === 'number' ? generation.max_new_token : null,
+          shortResponses: generation.enable_short_responses === true,
           contextLength: contextLimit,
         } : null,
       };
@@ -1196,11 +1224,13 @@ function pageChatGeneration(status) {
   return {
     temperature: status.generation.temperature,
     maxNewTokens: status.generation.maxNewTokens,
+    shortResponses: status.generation.shortResponses === true,
     contextLength: status.generation.contextLength,
     profile: null,
     sources: {
       temperature: 'janitorai-page',
       maxNewTokens: 'janitorai-page',
+      shortResponses: 'janitorai-page',
       contextLength: 'janitorai-page',
     },
     requestOverrides: null,
@@ -1862,15 +1892,24 @@ function createJanitorWindow() {
   });
   const wc = janitorWindow.webContents;
   wc.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('https://')) {
-      return {
-        action: 'allow',
-        overrideBrowserWindowOptions: {
-          autoHideMenuBar: true,
-          icon: windowIcon(),
-          webPreferences: { partition: PARTITION, contextIsolation: true, nodeIntegration: false, sandbox: true },
-        },
-      };
+    // Keep new-tab links in the JanitorAI window so chat target tracking stays accurate.
+    let targetUrl = null;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') targetUrl = parsed.toString();
+    } catch {
+      targetUrl = null;
+    }
+    if (targetUrl) {
+      setImmediate(() => {
+        if (!janitorWindow || janitorWindow.isDestroyed()) return;
+        const contents = janitorWindow.webContents;
+        if (contents.isDestroyed()) return;
+        contents.loadURL(targetUrl).catch((err) => {
+          if (err?.code === 'ERR_ABORTED' || err?.errno === -3) return;
+          log('warn', `Could not open link in the JanitorAI window: ${err.message || err}`);
+        });
+      });
     }
     return { action: 'deny' };
   });
@@ -1882,7 +1921,7 @@ function createJanitorWindow() {
   broadcastState();
 }
 
-// Tracks every JanitorAI window (main window and popups) for session reads and route changes.
+// Tracks every JanitorAI window and its contents for session reads and route changes.
 function trackJanitorContents(contents) {
   if (contents.session !== janitorSession) return;
   janitorContents.add(contents);
@@ -2050,6 +2089,21 @@ function registerIpc() {
       await startServer();
     } else {
       broadcastState();
+    }
+    if (next.shortResponses !== before.shortResponses) {
+      const enabled = next.shortResponses === true;
+      void syncGenerationSettingsToJanitor({ shortResponses: enabled })
+        .then(() => {
+          log('info', `Response length synced to JanitorAI: ${enabled ? 'Shorter' : 'Standard'}.`);
+        })
+        .catch((err) => {
+          const message = err?.message || String(err);
+          if (/not signed in/i.test(message)) {
+            log('info', `Response length saved locally; JanitorAI sync skipped: ${message}`);
+          } else {
+            log('warn', `Response length saved, but JanitorAI sync failed: ${message}`);
+          }
+        });
     }
     return stateSnapshot();
   });

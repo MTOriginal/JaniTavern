@@ -64,6 +64,8 @@ export class Bridge {
     const sources = {
       temperature: numberOrNull(liveGeneration?.temperature) != null ? 'janitorai-profile' : 'defaults',
       maxNewTokens: numberOrNull(liveGeneration?.max_new_token) != null ? 'janitorai-profile' : 'defaults',
+      shortResponses:
+        typeof liveGeneration?.enable_short_responses === 'boolean' ? 'janitorai-profile' : 'defaults',
       contextLength: 'janitorai-plan',
     };
 
@@ -78,6 +80,12 @@ export class Bridge {
         sources.maxNewTokens = 'sillytavern-sync';
       }
     }
+    const shortResponses =
+      typeof settings.shortResponses === 'boolean'
+        ? settings.shortResponses
+        : localGeneration.enable_short_responses === true;
+    generation.enable_short_responses = shortResponses;
+    sources.shortResponses = 'janitavern-setting';
     if (overrides?.temperature != null) {
       generation.temperature = overrides.temperature;
       sources.temperature = 'sillytavern-request';
@@ -179,7 +187,7 @@ export class Bridge {
       this.onLog('debug', `generateAlpha body: ${body.chatMessages.length} message(s), persona=${personaName ?? 'profile'}`);
       this.onLog(
         'info',
-        `JanitorAI generation settings: temperature=${formatSetting(generation.temperature)} (${sources.temperature}), max_tokens=${formatSetting(generation.max_new_token)} (${sources.maxNewTokens})`,
+        `JanitorAI generation settings: temperature=${formatSetting(generation.temperature)} (${sources.temperature}), max_tokens=${formatSetting(generation.max_new_token)} (${sources.maxNewTokens}), response_length=${shortResponses ? 'shorter' : 'standard'} (${sources.shortResponses})`,
       );
 
       let content = '';
@@ -234,10 +242,12 @@ export class Bridge {
         generation: {
           temperature: numberOrNull(generation.temperature),
           maxNewTokens: numberOrNull(generation.max_new_token),
+          shortResponses,
           contextLength,
           profile: {
             temperature: numberOrNull(baseGeneration.temperature),
             maxNewTokens: numberOrNull(baseGeneration.max_new_token),
+            shortResponses: baseGeneration.enable_short_responses === true,
             contextLength,
           },
           sources,

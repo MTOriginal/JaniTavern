@@ -359,10 +359,13 @@ test('Bridge keeps the reply even when saving it to the chat fails, and applies 
   const body = calls.find((c) => c.name === 'streamGenerate').body;
   assert.equal(body.userConfig.generation_settings.temperature, 0.3);
   assert.equal(body.userConfig.generation_settings.max_new_token, 256);
+  assert.equal(body.userConfig.generation_settings.enable_short_responses, false);
   assert.equal(result.generation.temperature, 0.3);
   assert.equal(result.generation.maxNewTokens, 256);
+  assert.equal(result.generation.shortResponses, false);
   assert.equal(result.generation.sources.temperature, 'sillytavern-request');
-  assert.deepEqual(result.generation.profile, { temperature: 1, maxNewTokens: 0, contextLength: 9001 });
+  assert.equal(result.generation.sources.shortResponses, 'janitavern-setting');
+  assert.deepEqual(result.generation.profile, { temperature: 1, maxNewTokens: 0, shortResponses: false, contextLength: 9001 });
   assert.deepEqual(body.personas, undefined);
   assert.ok(logs.some((l) => l.level === 'warn' && /Could not save the bot reply/.test(l.message)));
   assert.equal(saves, 2);
@@ -498,16 +501,19 @@ test('Bridge uses the live JanitorAI profile generation settings when SillyTaver
   assert.equal(body.userConfig.generation_settings.top_p, 0.9);
   assert.equal(body.userConfig.generation_settings.top_k, 42);
   assert.equal(body.userConfig.generation_settings.frequency_penalty, 1.2);
+  assert.equal(body.userConfig.generation_settings.enable_short_responses, false);
   assert.equal(body.userConfig.llm_prompt, 'Live JanitorAI prompt');
   assert.deepEqual(body.userConfig.bad_words, ['badword']);
   assert.deepEqual(result.generation, {
     temperature: 0.55,
     maxNewTokens: 777,
+    shortResponses: false,
     contextLength: 45005,
-    profile: { temperature: 0.55, maxNewTokens: 777, contextLength: 45005 },
+    profile: { temperature: 0.55, maxNewTokens: 777, shortResponses: false, contextLength: 45005 },
     sources: {
       temperature: 'janitorai-profile',
       maxNewTokens: 'janitorai-profile',
+      shortResponses: 'janitavern-setting',
       contextLength: 'janitorai-plan',
     },
     requestOverrides: { temperature: null, maxNewTokens: null },
@@ -551,14 +557,17 @@ test('Bridge layers synced SillyTavern values and request overrides over the liv
   assert.equal(firstBody.userConfig.generation_settings.max_new_token, 350);
   assert.equal(firstBody.userConfig.generation_settings.top_k, 42);
   assert.equal(firstBody.userConfig.generation_settings.context_length, 128000);
+  assert.equal(firstBody.userConfig.generation_settings.enable_short_responses, false);
   assert.deepEqual(synced.generation, {
     temperature: 0.2,
     maxNewTokens: 350,
+    shortResponses: false,
     contextLength: 9001,
-    profile: { temperature: 0.55, maxNewTokens: 777, contextLength: 9001 },
+    profile: { temperature: 0.55, maxNewTokens: 777, shortResponses: false, contextLength: 9001 },
     sources: {
       temperature: 'sillytavern-sync',
       maxNewTokens: 'sillytavern-sync',
+      shortResponses: 'janitavern-setting',
       contextLength: 'janitorai-plan',
     },
     requestOverrides: { temperature: null, maxNewTokens: null },
@@ -573,19 +582,92 @@ test('Bridge layers synced SillyTavern values and request overrides over the liv
   assert.equal(secondBody.userConfig.generation_settings.temperature, 0.3);
   assert.equal(secondBody.userConfig.generation_settings.max_new_token, 120);
   assert.equal(secondBody.userConfig.generation_settings.top_k, 42);
+  assert.equal(secondBody.userConfig.generation_settings.enable_short_responses, false);
   assert.deepEqual(overridden.generation, {
     temperature: 0.3,
     maxNewTokens: 120,
+    shortResponses: false,
     contextLength: 9001,
-    profile: { temperature: 0.55, maxNewTokens: 777, contextLength: 9001 },
+    profile: { temperature: 0.55, maxNewTokens: 777, shortResponses: false, contextLength: 9001 },
     sources: {
       temperature: 'sillytavern-request',
       maxNewTokens: 'sillytavern-request',
+      shortResponses: 'janitavern-setting',
       contextLength: 'janitorai-plan',
     },
     requestOverrides: { temperature: 0.3, maxNewTokens: 120 },
     liveProfileConfig: true,
   });
+});
+
+test('Bridge applies the JaniTavern response length even when SillyTavern sync is off', async () => {
+  const { client, calls } = fakeClient({
+    async getProfile() {
+      return {
+        id: 'user-1',
+        name: 'Sam',
+        user_name: 'sam',
+        config: {
+          api: 'janitor',
+          generation_settings: {
+            temperature: 0.55,
+            max_new_token: 777,
+            enable_short_responses: false,
+          },
+        },
+      };
+    },
+  });
+  const bridge = new Bridge({
+    client,
+    getTarget: () => ({ chatId: 'old', characterId: 'char-1', personaId: 'persona-1' }),
+    getConfig: () => ({
+      syncGenerationSettings: false,
+      shortResponses: true,
+      janitorConfig: {
+        api: 'janitor',
+        generation_settings: { temperature: 1, max_new_token: 0, enable_short_responses: false },
+      },
+    }),
+  });
+
+  const result = await bridge.generate({ prompt: 'hi' });
+  const body = calls.find((c) => c.name === 'streamGenerate').body;
+  assert.equal(body.userConfig.generation_settings.enable_short_responses, true);
+  assert.equal(result.generation.shortResponses, true);
+  assert.equal(result.generation.sources.shortResponses, 'janitavern-setting');
+  assert.equal(result.generation.profile.shortResponses, false);
+});
+
+test('Bridge sends Standard response length over a live Shorter profile value', async () => {
+  const { client, calls } = fakeClient({
+    async getProfile() {
+      return {
+        id: 'user-1',
+        name: 'Sam',
+        user_name: 'sam',
+        config: {
+          api: 'janitor',
+          generation_settings: { temperature: 0.55, max_new_token: 777, enable_short_responses: true },
+        },
+      };
+    },
+  });
+  const bridge = new Bridge({
+    client,
+    getTarget: () => ({ chatId: 'old', characterId: 'char-1', personaId: 'persona-1' }),
+    getConfig: () => ({
+      syncGenerationSettings: true,
+      shortResponses: false,
+      janitorConfig: { generation_settings: { temperature: 0.2, max_new_token: 350 } },
+    }),
+  });
+
+  const result = await bridge.generate({ prompt: 'hi' });
+  const body = calls.find((c) => c.name === 'streamGenerate').body;
+  assert.equal(body.userConfig.generation_settings.enable_short_responses, false);
+  assert.equal(result.generation.shortResponses, false);
+  assert.equal(result.generation.profile.shortResponses, true);
 });
 
 test('Bridge surfaces upstream failures from the stream', async () => {

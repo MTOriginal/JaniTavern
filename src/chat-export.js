@@ -74,28 +74,93 @@ function messageCreatedAt(message) {
 }
 
 /**
+ * Mirrors JanitorAI's message grouping: trailing bot messages are collected into
+ * one or more oldest-first arrays, split at continuation markers.
+ */
+function groupTrailingBotMessages(messages) {
+  const t = [...messages];
+  const groups = [];
+  let run = [];
+  for (let index = t.length - 1; index > 0; index -= 1) {
+    const [message] = t.splice(index, 1);
+    if (Array.isArray(message) || !message?.is_bot) {
+      t.push(message);
+      break;
+    }
+    run.push(message);
+    const metadata = message.metadata && typeof message.metadata === 'object' ? message.metadata : {};
+    if (metadata.is_continuation === true) {
+      groups.push(run.reverse());
+      run = [];
+    }
+  }
+  if (run.length > 0) groups.push(run.reverse());
+  for (let index = groups.length - 1; index >= 0; index -= 1) {
+    t.push(groups[index]);
+  }
+  return t;
+}
+
+function pickGroupedMessage(entry) {
+  // Mirrors JanitorAI's Ar helper: prefer the selected real message, else the first real one.
+  const real = entry.filter((message) => message?.id > 0);
+  const pool = real.length > 0 ? real : entry;
+  return pool.find((message) => message?.is_main) ?? pool[0] ?? null;
+}
+
+function selectDisplayedMessages(grouped) {
+  const displayed = [];
+  for (let index = 0; index < grouped.length; index += 1) {
+    const entry = grouped[index];
+    const isLast = index === grouped.length - 1;
+    if (Array.isArray(entry)) {
+      if (isLast) {
+        const chosen = pickGroupedMessage(entry);
+        if (chosen) displayed.push(chosen);
+      } else {
+        const mains = entry.filter((message) => message?.is_main);
+        if (mains.length > 0) {
+          for (const message of mains) displayed.push(message);
+        } else {
+          const chosen = pickGroupedMessage(entry);
+          if (chosen) displayed.push(chosen);
+        }
+      }
+    } else if (entry && (isLast || entry.is_main)) {
+      displayed.push(entry);
+    }
+  }
+  return displayed;
+}
+
+/**
  * Turns JanitorAI's newest-first chatMessages into chronological transcript entries.
- * Non-selected bot alternatives are skipped, and continuation chunks are folded
- * into the reply they continue.
+ * Earlier reply alternatives keep only the selected (is_main) entry, while the
+ * newest reply group is kept even when its reply is not marked is_main yet.
+ * Continuation chunks are folded into the reply they continue.
  */
 export function collectTranscriptMessages(view) {
-  const rawMessages = Array.isArray(view?.chatMessages) ? [...view.chatMessages].reverse() : [];
+  const rawMessages = [];
+  if (Array.isArray(view?.chatMessages)) {
+    for (const message of [...view.chatMessages].reverse()) {
+      if (!message || typeof message !== 'object') continue;
+      if (message.is_message === false) continue;
+      rawMessages.push(message);
+    }
+  }
+  const displayedMessages = selectDisplayedMessages(groupTrailingBotMessages(rawMessages));
   const personas = personaLookup(view);
   const chatPersona = view?.chat?.persona_id != null ? personas.get(String(view.chat.persona_id)) : null;
   const characterName = view?.character?.name || view?.chat?.character_name || 'Character';
   const transcript = [];
 
-  for (const message of rawMessages) {
-    if (!message || typeof message !== 'object') continue;
-    if (message.is_message === false) continue;
+  for (const message of displayedMessages) {
     const text = messageText(message);
     if (text == null) continue;
 
     const isBot = message.is_bot === true;
     const metadata = message.metadata && typeof message.metadata === 'object' ? message.metadata : {};
     const isContinuation = metadata.is_continuation === true || message.is_continuation === true;
-
-    if (isBot && message.is_main === false && !isContinuation) continue;
 
     if (isContinuation) {
       const previous = transcript.at(-1);

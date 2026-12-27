@@ -390,7 +390,8 @@ test('updates generation settings from the local control endpoint and applies th
       syncGenerationSettings: false,
       temperature: 1,
       maxNewTokens: 0,
-      effective: { temperature: 1, maxNewTokens: 0, contextLength: null, source: 'local' },
+      shortResponses: false,
+      effective: { temperature: 1, maxNewTokens: 0, shortResponses: false, contextLength: null, source: 'local' },
     });
 
     res = await fetch(`${base}/jani/generation-settings`, {
@@ -404,7 +405,8 @@ test('updates generation settings from the local control endpoint and applies th
       syncGenerationSettings: true,
       temperature: 0.35,
       maxNewTokens: 512,
-      effective: { temperature: 0.35, maxNewTokens: 512, contextLength: null, source: 'local' },
+      shortResponses: false,
+      effective: { temperature: 0.35, maxNewTokens: 512, shortResponses: false, contextLength: null, source: 'local' },
     });
 
     await fetch(`${base}/v1/chat/completions`, {
@@ -509,6 +511,7 @@ test('allows generation settings and helpers from another device when LAN access
       sendNewChat: false,
       sendWholePrompt: false,
       redirectToNewChat: true,
+      shortResponses: false,
     });
 
     res = await fetch(`${base}/jani/app-settings`, {
@@ -521,6 +524,7 @@ test('allows generation settings and helpers from another device when LAN access
       sendNewChat: false,
       sendWholePrompt: true,
       redirectToNewChat: false,
+      shortResponses: false,
     });
 
     settings = { ...settings, apiKey: 'secret-token' };
@@ -650,12 +654,14 @@ test('updates non-connection app settings from SillyTavern and rejects protected
         sendNewChat: true,
         sendWholePrompt: false,
         redirectToNewChat: true,
+        shortResponses: false,
       },
     });
     assert.deepEqual(Object.keys(payload.settings).sort(), [
       'redirectToNewChat',
       'sendNewChat',
       'sendWholePrompt',
+      'shortResponses',
     ]);
 
     res = await post({
@@ -669,6 +675,7 @@ test('updates non-connection app settings from SillyTavern and rejects protected
       sendNewChat: false,
       sendWholePrompt: true,
       redirectToNewChat: false,
+      shortResponses: false,
     });
     assert.deepEqual(patches, [{
       sendNewChat: false,
@@ -685,6 +692,7 @@ test('updates non-connection app settings from SillyTavern and rejects protected
       { label: 'New chat per prompt', value: 'Off' },
       { label: 'Whole SillyTavern prompt', value: 'On' },
       { label: 'Switch window to new chat', value: 'Off' },
+      { label: 'Response length', value: 'Standard' },
     ]);
     assert.ok(logs.some((line) => line.level === 'info' && /App settings updated from SillyTavern/.test(line.message)));
 
@@ -695,6 +703,7 @@ test('updates non-connection app settings from SillyTavern and rejects protected
       sendNewChat: false,
       sendWholePrompt: false,
       redirectToNewChat: false,
+      shortResponses: false,
     });
     assert.equal(patches.length, 2);
 
@@ -751,6 +760,7 @@ test('reports app settings as read-only when no settings updater is configured',
       sendNewChat: true,
       sendWholePrompt: false,
       redirectToNewChat: true,
+      shortResponses: false,
     });
 
     res = await fetch(`${base}/jani/app-settings`, {
@@ -816,7 +826,8 @@ test('syncs generation settings to JanitorAI and returns confirmed effective val
       syncGenerationSettings: true,
       temperature: 0.42,
       maxNewTokens: 321,
-      effective: { temperature: 0.42, maxNewTokens: 321, contextLength: 128000, source: 'janitorai' },
+      shortResponses: false,
+      effective: { temperature: 0.42, maxNewTokens: 321, shortResponses: false, contextLength: 128000, source: 'janitorai' },
     });
     assert.deepEqual(calls, [{ temperature: 0.42, maxTokens: 321 }]);
     assert.equal(settings.syncGenerationSettings, true);
@@ -828,7 +839,7 @@ test('syncs generation settings to JanitorAI and returns confirmed effective val
     assert.equal(entry.title, 'Generation settings synced to JanitorAI');
     assert.deepEqual(entry.details, [
       { label: 'SillyTavern requested', value: 'temperature 0.42, max tokens 321' },
-      { label: 'JanitorAI effective', value: 'temperature 0.42, max tokens 321' },
+      { label: 'JanitorAI effective', value: 'temperature 0.42, max tokens 321, response length Standard' },
       { label: 'Applied via', value: 'open JanitorAI page' },
     ]);
     assert.ok(logs.some((line) => line.level === 'info' && /applied to JanitorAI open page/.test(line.message)));
@@ -849,7 +860,8 @@ test('reports the current JanitorAI effective settings on GET', async () => {
         syncGenerationSettings: true,
         temperature: 0.5,
         maxNewTokens: 200,
-        effective: { temperature: 0.7, maxNewTokens: 400, contextLength: 128000, source: 'janitorai' },
+        shortResponses: false,
+        effective: { temperature: 0.7, maxNewTokens: 400, shortResponses: null, contextLength: 128000, source: 'janitorai' },
       });
     },
     {
@@ -914,6 +926,7 @@ test('returns a clear 502 when JanitorAI settings sync fails while keeping local
     assert.deepEqual(body.effective, {
       temperature: 0.5,
       maxNewTokens: 256,
+      shortResponses: false,
       contextLength: 50000,
       source: 'local',
     });
@@ -950,7 +963,7 @@ test('runs a prompt helper through JanitorAI and records the kept result and eff
         action: 'enhance',
         text: 'Polished text.',
         chatId: 'chat-123',
-        generation: { temperature: 0.6, maxNewTokens: 250, contextLength: 128000 },
+        generation: { temperature: 0.6, maxNewTokens: 250, shortResponses: null, contextLength: 128000 },
         durationMs: 2100,
       });
     },
@@ -989,9 +1002,15 @@ test('runs a prompt helper through JanitorAI and records the kept result and eff
       channel: 'helper',
       temperature: 0.6,
       maxNewTokens: 250,
+      shortResponses: null,
       contextLength: 128000,
       profile: null,
-      sources: { temperature: 'janitorai-page', maxNewTokens: 'janitorai-page', contextLength: 'janitorai-page' },
+      sources: {
+        temperature: 'janitorai-page',
+        maxNewTokens: 'janitorai-page',
+        shortResponses: 'janitorai-page',
+        contextLength: 'janitorai-page',
+      },
       requestOverrides: null,
     },
   ]);
@@ -1147,6 +1166,7 @@ test('routes chat completions through the open JanitorAI chat when new chat per 
       channel: 'chat',
       temperature: 0.7,
       maxNewTokens: 350,
+      shortResponses: null,
       contextLength: 9001,
       profile: null,
       sources: {
@@ -1580,7 +1600,8 @@ test('records prompts, replies, and effective generation info in the console', a
   assert.equal(replyDetails['Effective temperature'], '0.4 (SillyTavern request)');
   assert.equal(replyDetails['Effective max tokens'], '128 (SillyTavern request)');
   assert.equal(replyDetails['Context limit'], '128000');
-  assert.equal(replyDetails['JanitorAI profile'], 'temperature 0.7, max tokens 400');
+  assert.equal(replyDetails['Effective response length'], 'unset (unknown)');
+  assert.equal(replyDetails['JanitorAI profile'], 'temperature 0.7, max tokens 400, response length unset');
   assert.equal(replyDetails['JanitorAI chat'], 'chat-1');
   assert.equal(replyDetails.Persona, 'Kit');
   assert.equal(replyDetails['Generation request'], 'req_1');
@@ -1590,6 +1611,7 @@ test('records prompts, replies, and effective generation info in the console', a
       channel: 'chat',
       temperature: 0.4,
       maxNewTokens: 128,
+      shortResponses: null,
       contextLength: 128000,
       profile: { temperature: 0.7, maxNewTokens: 400 },
       sources: {
@@ -2116,4 +2138,340 @@ test('protects /jani/new-chat and /jani/import-current-chat from LAN without the
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('app settings sync changes to JanitorAI response length', async () => {
+  let settings = {
+    apiKey: '',
+    syncGenerationSettings: false,
+    sendNewChat: true,
+    sendWholePrompt: false,
+    redirectToNewChat: true,
+    shortResponses: false,
+  };
+  const patches = [];
+  const syncCalls = [];
+  const logs = [];
+  const consoleEntries = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'ok', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    updateSettings: (patch) => {
+      patches.push(patch);
+      settings = { ...settings, ...patch };
+      return settings;
+    },
+    syncGenerationSettings: async (args) => {
+      syncCalls.push(args);
+      return { effective: { temperature: 1, maxNewTokens: 0, shortResponses: args.shortResponses, contextLength: null }, via: 'api' };
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (body) => fetch(`${base}/jani/app-settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    let res = await post({ shortResponses: true });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).settings.shortResponses, true);
+    assert.deepEqual(syncCalls, [{ shortResponses: true }]);
+    assert.deepEqual(patches, [{ shortResponses: true }]);
+    assert.equal(settings.shortResponses, true);
+    assert.ok(logs.some((line) => line.level === 'info' && /Response length synced to JanitorAI: Shorter\./.test(line.message)));
+    assert.ok(logs.some((line) => /App settings updated from SillyTavern: .*response length Shorter/.test(line.message)));
+    assert.ok(consoleEntries.some((entry) => entry.kind === 'settings'
+      && entry.details.some((detail) => detail.label === 'Response length' && detail.value === 'Shorter')));
+
+    res = await post({ shortResponses: true });
+    assert.equal(res.status, 200);
+    assert.equal(syncCalls.length, 1);
+    assert.equal(patches.length, 2);
+
+    res = await post({ shortResponses: false });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).settings.shortResponses, false);
+    assert.deepEqual(syncCalls, [{ shortResponses: true }, { shortResponses: false }]);
+    assert.ok(logs.some((line) => line.level === 'info' && /Response length synced to JanitorAI: Standard\./.test(line.message)));
+
+    res = await post({ shortResponses: 'yes' });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_SETTINGS');
+    assert.equal(syncCalls.length, 2);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('app settings keeps response length saved when JanitorAI sync fails', async () => {
+  async function runCase(errorMessage, expectedLevel, expectedPattern) {
+    let settings = {
+      apiKey: '',
+      syncGenerationSettings: false,
+      sendNewChat: true,
+      sendWholePrompt: false,
+      redirectToNewChat: true,
+      shortResponses: false,
+    };
+    const logs = [];
+    const server = createOpenAiServer({
+      bridge: { generate: async () => ({ content: 'ok', finishReason: 'stop' }) },
+      getSettings: () => settings,
+      updateSettings: (patch) => {
+        settings = { ...settings, ...patch };
+        return settings;
+      },
+      syncGenerationSettings: async () => {
+        throw new Error(errorMessage);
+      },
+      onLog: (level, message) => logs.push({ level, message }),
+    });
+    await listenForTest(server);
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.address().port}/jani/app-settings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ shortResponses: true }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).settings.shortResponses, true);
+      assert.equal(settings.shortResponses, true);
+      assert.ok(logs.some((line) => line.level === expectedLevel && expectedPattern.test(line.message)));
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  await runCase('Network down', 'warn', /Response length saved, but JanitorAI sync failed: Network down/);
+  await runCase('Not signed in to JanitorAI.', 'info', /Response length saved locally; JanitorAI sync skipped: Not signed in/);
+});
+
+test('generation settings endpoint accepts response length, syncs it, and reports effective response length', async () => {
+  let settings = {
+    apiKey: '',
+    syncGenerationSettings: false,
+    shortResponses: false,
+    janitorConfig: {
+      generation_settings: {
+        temperature: 0.5,
+        max_new_token: 300,
+        enable_short_responses: false,
+        context_length: 50000,
+      },
+    },
+  };
+  const syncCalls = [];
+  const logs = [];
+  const consoleEntries = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'ok', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    updateSettings: (patch) => {
+      const { janitorConfig, ...rest } = patch;
+      settings = {
+        ...settings,
+        ...rest,
+        janitorConfig: {
+          ...settings.janitorConfig,
+          generation_settings: {
+            ...settings.janitorConfig.generation_settings,
+            ...(janitorConfig?.generation_settings ?? {}),
+          },
+        },
+      };
+      return settings;
+    },
+    syncGenerationSettings: async (args) => {
+      syncCalls.push(args);
+      return {
+        effective: { temperature: 0.5, maxNewTokens: 300, shortResponses: true, contextLength: 128000 },
+        via: 'api',
+      };
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    let res = await fetch(`${base}/jani/generation-settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ shortResponses: true }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      ok: true,
+      syncGenerationSettings: true,
+      temperature: 0.5,
+      maxNewTokens: 300,
+      shortResponses: true,
+      effective: {
+        temperature: 0.5,
+        maxNewTokens: 300,
+        shortResponses: true,
+        contextLength: 128000,
+        source: 'janitorai',
+      },
+    });
+    assert.deepEqual(syncCalls, [{ shortResponses: true }]);
+    assert.equal(settings.shortResponses, true);
+    assert.equal(settings.janitorConfig.generation_settings.enable_short_responses, true);
+    const entry = consoleEntries.find((item) => item.kind === 'settings');
+    assert.equal(entry.title, 'Generation settings synced to JanitorAI');
+    assert.deepEqual(entry.details, [
+      { label: 'SillyTavern requested', value: 'response length Shorter' },
+      { label: 'JanitorAI effective', value: 'temperature 0.5, max tokens 300, response length Shorter' },
+      { label: 'Applied via', value: 'JanitorAI account API' },
+    ]);
+    assert.ok(logs.some((line) => line.level === 'info'
+      && /Generation settings from SillyTavern: temperature 0.5, max tokens 300, response length Shorter \(applied to JanitorAI account\)/.test(line.message)));
+
+    res = await fetch(`${base}/jani/generation-settings`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      ok: true,
+      syncGenerationSettings: true,
+      temperature: 0.5,
+      maxNewTokens: 300,
+      shortResponses: true,
+      effective: {
+        temperature: 0.5,
+        maxNewTokens: 300,
+        shortResponses: true,
+        contextLength: 50000,
+        source: 'local',
+      },
+    });
+
+    for (const body of [{ shortResponses: 'yes' }, { temperature: 0.4, shortResponses: 'yes' }]) {
+      res = await fetch(`${base}/jani/generation-settings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error.code, 'INVALID_SETTINGS');
+    }
+    assert.equal(syncCalls.length, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('generation settings endpoint keeps requested response length locally when sync fails', async () => {
+  let settings = {
+    apiKey: '',
+    syncGenerationSettings: false,
+    shortResponses: false,
+    janitorConfig: {
+      generation_settings: {
+        temperature: 1,
+        max_new_token: 0,
+        enable_short_responses: false,
+        context_length: 50000,
+      },
+    },
+  };
+  const consoleEntries = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'ok', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    updateSettings: (patch) => {
+      const { janitorConfig, ...rest } = patch;
+      settings = {
+        ...settings,
+        ...rest,
+        janitorConfig: {
+          ...settings.janitorConfig,
+          generation_settings: {
+            ...settings.janitorConfig.generation_settings,
+            ...(janitorConfig?.generation_settings ?? {}),
+          },
+        },
+      };
+      return settings;
+    },
+    syncGenerationSettings: async () => {
+      throw new Error('Not signed in to JanitorAI.');
+    },
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/jani/generation-settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ shortResponses: true }),
+    });
+    assert.equal(res.status, 502);
+    const body = await res.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.error.code, 'JANITOR_SYNC_FAILED');
+    assert.equal(body.shortResponses, true);
+    assert.deepEqual(body.effective, {
+      temperature: 1,
+      maxNewTokens: 0,
+      shortResponses: true,
+      contextLength: 50000,
+      source: 'local',
+    });
+    assert.equal(settings.shortResponses, true);
+    assert.equal(settings.janitorConfig.generation_settings.enable_short_responses, true);
+    const errorEntry = consoleEntries.find((item) => item.kind === 'error');
+    assert.ok(errorEntry.details.some((detail) => detail.label === 'SillyTavern requested' && detail.value === 'response length Shorter'));
+    assert.ok(errorEntry.details.some((detail) => detail.label === 'Saved in JaniTavern' && detail.value === 'temperature 1, max tokens 0, response length Shorter'));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('chat completions log the configured response length in requested and effective settings', async () => {
+  const entries = [];
+  const effective = [];
+  await withServer(
+    async () => ({
+      content: 'Hi',
+      finishReason: 'stop',
+      chatId: 'chat-1',
+      generation: {
+        temperature: 0.4,
+        maxNewTokens: 128,
+        shortResponses: true,
+        contextLength: 128000,
+        profile: { temperature: 0.7, maxNewTokens: 400, shortResponses: false },
+        sources: {
+          temperature: 'sillytavern-request',
+          maxNewTokens: 'sillytavern-request',
+          shortResponses: 'janitavern-setting',
+          contextLength: 'janitorai-profile',
+        },
+        requestOverrides: { temperature: 0.4, maxNewTokens: 128 },
+      },
+    }),
+    { shortResponses: true, syncGenerationSettings: true },
+    async ({ base }) => {
+      const res = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(userRequest({ temperature: 0.4, max_tokens: 128 })),
+      });
+      assert.equal(res.status, 200);
+    },
+    {
+      onConsole: (entry) => entries.push(entry),
+      onEffective: (info) => effective.push(info),
+    },
+  );
+
+  const promptDetails = Object.fromEntries(entries[0].details.map((detail) => [detail.label, detail.value]));
+  assert.equal(promptDetails['Requested settings'], 'temperature 0.4, max tokens 128, response length Shorter');
+  const replyDetails = Object.fromEntries(entries[1].details.map((detail) => [detail.label, detail.value]));
+  assert.equal(replyDetails['Effective response length'], 'Shorter (JaniTavern setting)');
+  assert.equal(replyDetails['JanitorAI profile'], 'temperature 0.7, max tokens 400, response length Standard');
+  assert.equal(effective[0].shortResponses, true);
 });

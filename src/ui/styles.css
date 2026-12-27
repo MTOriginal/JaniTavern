@@ -215,6 +215,7 @@ button.small {
 
 button:focus-visible,
 input:focus-visible,
+select:focus-visible,
 summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -231,7 +232,8 @@ summary:focus-visible {
   margin-bottom: 4px;
 }
 
-.field input {
+.field input,
+.field select {
   width: 100%;
   font: inherit;
   color: var(--ink);
@@ -240,6 +242,10 @@ summary:focus-visible {
   border-radius: 4px;
   padding: 8px 10px;
   min-height: 36px;
+}
+
+.field select {
+  cursor: pointer;
 }
 
 .field input[readonly] {
