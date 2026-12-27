@@ -67,6 +67,7 @@ const KIND_LABELS = {
   'helper-prompt': 'Helper prompt',
   'helper-result': 'Helper result',
   settings: 'Settings',
+  edit: 'Edit',
   error: 'Error',
   notice: 'Notice',
 };

@@ -1481,6 +1481,24 @@ test('returns PAGE_CHAT_UNAVAILABLE when open-chat mode has no page runner', asy
     assert.equal(res.status, 503);
     json = await res.json();
     assert.equal(json.error.code, 'PAGE_CHAT_UNAVAILABLE');
+
+    res = await fetch(`${base}/jani/continue`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 503);
+    json = await res.json();
+    assert.equal(json.error.code, 'PAGE_CHAT_UNAVAILABLE');
+
+    res = await fetch(`${base}/jani/edit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'Edited' }),
+    });
+    assert.equal(res.status, 503);
+    json = await res.json();
+    assert.equal(json.error.code, 'PAGE_EDIT_UNAVAILABLE');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -1619,6 +1637,304 @@ test('serializes concurrent prompts', async () => {
     assert.deepEqual(order, ['start:first', 'end:first', 'start:second', 'end:second']);
     assert.equal(results[0].choices[0].message.content, 'first');
     assert.equal(results[1].choices[0].message.content, 'second');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('arms one explicit open-chat continue through /jani/continue', async () => {
+  const pageCalls = [];
+  const logs = [];
+  const consoleEntries = [];
+  let settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runPageChat: async (args) => {
+      pageCalls.push(args);
+      args.onStarted?.();
+      return { content: pageCalls.length === 2 ? 'more text' : `Reply ${pageCalls.length}`, finishReason: 'stop', chatId: 'chat-1' };
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const postChat = (messages = userRequest().messages) => fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'janitorai', messages }),
+  });
+  const armContinue = (body = {}) => fetch(`${base}/jani/continue`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const armSwipe = (body = {}) => fetch(`${base}/jani/regenerate`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    let res = await postChat();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 1);
+    assert.equal(pageCalls[0].regenerate, false);
+    assert.equal(pageCalls[0].continue, false);
+
+    res = await armContinue();
+    assert.equal(res.status, 200);
+    let payload = await res.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.armed, true);
+    assert.equal(payload.expiresInMs > 0, true);
+
+    consoleEntries.length = 0;
+    res = await postChat([]);
+    assert.equal(res.status, 200);
+    const continued = await res.json();
+    assert.equal(continued.choices[0].message.content, 'more text');
+    assert.equal(pageCalls.length, 2);
+    assert.equal(pageCalls[1].continue, true);
+    assert.equal(pageCalls[1].regenerate, false);
+    assert.equal(pageCalls[1].prompt, '');
+    const promptEntry = consoleEntries.find((entry) => entry.kind === 'prompt');
+    assert.equal(promptEntry.title, 'Continue requested in JanitorAI');
+    assert.equal(promptEntry.prompt, 'Continue the last JanitorAI reply in the open chat');
+    const promptDetails = Object.fromEntries(promptEntry.details.map((detail) => [detail.label, detail.value]));
+    assert.equal(promptDetails['Chat mode'], 'Continue the last reply in the open JanitorAI chat');
+
+    res = await postChat();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 3);
+    assert.equal(pageCalls[2].continue, false);
+    assert.equal(pageCalls[2].regenerate, false);
+
+    res = await armContinue();
+    assert.equal(res.status, 200);
+    await res.json();
+    res = await armContinue({ cancel: true });
+    assert.equal(res.status, 200);
+    payload = await res.json();
+    assert.equal(payload.armed, false);
+    assert.equal(payload.cancelled, true);
+    res = await postChat();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 4);
+    assert.equal(pageCalls[3].continue, false);
+
+    res = await armSwipe();
+    assert.equal(res.status, 200);
+    await res.json();
+    res = await armContinue();
+    assert.equal(res.status, 200);
+    await res.json();
+    res = await postChat();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 5);
+    assert.equal(pageCalls[4].continue, true);
+    assert.equal(pageCalls[4].regenerate, false);
+
+    res = await armContinue();
+    assert.equal(res.status, 200);
+    await res.json();
+    res = await armSwipe();
+    assert.equal(res.status, 200);
+    await res.json();
+    res = await postChat();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 6);
+    assert.equal(pageCalls[5].continue, false);
+    assert.equal(pageCalls[5].regenerate, true);
+
+    settings = { ...settings, sendNewChat: true };
+    res = await armContinue();
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).error.code, 'OPEN_CHAT_DISABLED');
+
+    res = await fetch(`${base}/jani/continue`);
+    assert.equal(res.status, 405);
+    assert.ok(logs.some((entry) => /Next open-chat SillyTavern request will continue/.test(entry.message)));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('expires an armed open-chat continue after its TTL', async () => {
+  const pageCalls = [];
+  const settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runPageChat: async (args) => {
+      pageCalls.push(args);
+      return { content: `Reply ${pageCalls.length}`, finishReason: 'stop', chatId: 'chat-1' };
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const postChat = () => fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'janitorai', messages: userRequest().messages }),
+  });
+  const realDateNow = Date.now;
+  let fakeNow = realDateNow();
+  Date.now = () => fakeNow;
+  try {
+    let res = await fetch(`${base}/jani/continue`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).armed, true);
+
+    fakeNow += 61_000;
+    res = await postChat();
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(pageCalls.length, 1);
+    assert.equal(pageCalls[0].continue, false);
+  } finally {
+    Date.now = realDateNow;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('edits the latest open-chat message through /jani/edit', async () => {
+  const editCalls = [];
+  const consoleEntries = [];
+  const logs = [];
+  let settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
+  let failNext = false;
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runPageEdit: async (args) => {
+      editCalls.push(args);
+      if (failNext) throw new BridgeError('JanitorAI cannot edit the latest reply.', { code: 'NOT_EDITABLE', status: 409 });
+      return { text: args.text.trim(), changed: true, chatId: 'chat-7' };
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const edit = (body) => fetch(`${base}/jani/edit`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    let res = await edit({ text: '  Edited reply  ' });
+    assert.equal(res.status, 200);
+    let payload = await res.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.text, 'Edited reply');
+    assert.equal(payload.changed, true);
+    assert.equal(payload.chatId, 'chat-7');
+    assert.equal(editCalls.length, 1);
+    assert.equal(editCalls[0].text, '  Edited reply  ');
+    assert.ok(editCalls[0].signal);
+    assert.ok(logs.some((entry) => /Edited the latest JanitorAI reply from SillyTavern/.test(entry.message)));
+    const editEntry = consoleEntries.find((entry) => entry.kind === 'edit');
+    assert.equal(editEntry.title, 'JanitorAI reply edited from SillyTavern');
+    assert.equal(editEntry.reply, 'Edited reply');
+
+    res = await edit({});
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'EMPTY_EDIT');
+    res = await edit({ text: '   ' });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'EMPTY_EDIT');
+    res = await fetch(`${base}/jani/edit`);
+    assert.equal(res.status, 405);
+
+    failNext = true;
+    res = await edit({ text: 'Cannot save' });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).error.code, 'NOT_EDITABLE');
+    failNext = false;
+
+    settings = { ...settings, sendNewChat: true };
+    res = await edit({ text: 'Wrong mode' });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).error.code, 'OPEN_CHAT_DISABLED');
+    assert.equal(editCalls.length, 2);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('protects /jani/continue and /jani/edit from LAN without the API key', async () => {
+  let settings = { apiKey: 'secret-token', allowLan: true, syncGenerationSettings: false, sendNewChat: false };
+  const editCalls = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runPageChat: async () => ({ content: 'Lan continue', finishReason: 'stop', chatId: 'chat-lan' }),
+    runPageEdit: async (args) => {
+      editCalls.push(args);
+      return { text: args.text, changed: true, chatId: 'chat-lan' };
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const lanOrigin = 'http://192.168.1.50:8000';
+  try {
+    let res = await fetch(`${base}/jani/continue`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'invalid_api_key');
+    res = await fetch(`${base}/jani/edit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin },
+      body: JSON.stringify({ text: 'Edited' }),
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'invalid_api_key');
+    assert.equal(editCalls.length, 0);
+
+    res = await fetch(`${base}/jani/continue`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin, authorization: 'Bearer secret-token' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).armed, true);
+    res = await fetch(`${base}/jani/continue`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin, authorization: 'Bearer secret-token' },
+      body: JSON.stringify({ cancel: true }),
+    });
+    assert.equal(res.status, 200);
+
+    res = await fetch(`${base}/jani/edit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin, authorization: 'Bearer secret-token' },
+      body: JSON.stringify({ text: 'Edited from LAN' }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).text, 'Edited from LAN');
+    assert.equal(editCalls.length, 1);
+
+    settings = { ...settings, allowLan: false };
+    res = await fetch(`${base}/jani/edit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin, authorization: 'Bearer secret-token' },
+      body: JSON.stringify({ text: 'Edited from LAN' }),
+    });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error.code, 'LOCAL_ONLY');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

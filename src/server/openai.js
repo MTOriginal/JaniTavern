@@ -7,6 +7,7 @@ import { BridgeError } from '../bridge.js';
 const MODEL_ID = 'janitorai';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const REGENERATE_ARM_TTL_MS = 60_000;
+const CONTINUE_ARM_TTL_MS = 60_000;
 const APP_SETTING_KEYS = ['sendNewChat', 'sendWholePrompt', 'redirectToNewChat'];
 const CONNECTION_SETTING_KEYS = ['apiKey', 'port', 'allowLan', 'syncGenerationSettings'];
 
@@ -90,6 +91,13 @@ function consumeRegenerateArm(state, now = Date.now()) {
   const armedAt = Number(state.regenerateArmedAt) || 0;
   state.regenerateArmedAt = 0;
   return armedAt > 0 && now - armedAt <= REGENERATE_ARM_TTL_MS;
+}
+
+function consumeContinueArm(state, now = Date.now()) {
+  if (!state) return false;
+  const armedAt = Number(state.continueArmedAt) || 0;
+  state.continueArmedAt = 0;
+  return armedAt > 0 && now - armedAt <= CONTINUE_ARM_TTL_MS;
 }
 
 function estimateTokens(text) {
@@ -328,9 +336,10 @@ export function createOpenAiServer({
   syncGenerationSettings = null,
   runHelper = null,
   runPageChat = null,
+  runPageEdit = null,
   getEffectiveSettings = null,
 }) {
-  const openChatState = { regenerateArmedAt: 0 };
+  const openChatState = { regenerateArmedAt: 0, continueArmedAt: 0 };
   const server = http.createServer(async (req, res) => {
     res.setHeader('access-control-allow-origin', '*');
     res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
@@ -568,8 +577,84 @@ export function createOpenAiServer({
           return;
         }
         openChatState.regenerateArmedAt = Date.now();
+        openChatState.continueArmedAt = 0;
         onLog('info', 'Next open-chat SillyTavern request will swipe the last JanitorAI reply.');
         sendJson(res, 200, { ok: true, armed: true, expiresInMs: REGENERATE_ARM_TTL_MS });
+        return;
+      }
+
+      if (url.pathname === '/jani/continue') {
+        const current = getSettings();
+        const denied = checkExtensionAccess(req, current);
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/continue.`, { code: 'method_not_allowed' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (body.cancel === true) {
+          const hadArmed = openChatState.continueArmedAt > 0;
+          openChatState.continueArmedAt = 0;
+          if (hadArmed) onLog('info', 'Cancelled the pending open-chat continue.');
+          sendJson(res, 200, { ok: true, armed: false, cancelled: hadArmed });
+          return;
+        }
+        if (typeof runPageChat !== 'function') {
+          sendApiError(res, 503, 'Open-chat mode is not available. Restart JaniTavern before continuing in the open chat.', {
+            code: 'PAGE_CHAT_UNAVAILABLE',
+          });
+          return;
+        }
+        if (current.sendNewChat !== false) {
+          sendApiError(res, 409, 'Turn off "Start a new JanitorAI chat for every prompt" in JaniTavern Settings or JaniTavern Extra\'s JaniTavern settings to continue the open JanitorAI chat.', {
+            code: 'OPEN_CHAT_DISABLED',
+          });
+          return;
+        }
+        openChatState.continueArmedAt = Date.now();
+        openChatState.regenerateArmedAt = 0;
+        onLog('info', 'Next open-chat SillyTavern request will continue the last JanitorAI reply.');
+        sendJson(res, 200, { ok: true, armed: true, expiresInMs: CONTINUE_ARM_TTL_MS });
+        return;
+      }
+
+      if (url.pathname === '/jani/edit') {
+        const current = getSettings();
+        const denied = checkExtensionAccess(req, current);
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/edit.`, { code: 'method_not_allowed' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendApiError(res, 400, 'Request body must be a JSON object.', { code: 'INVALID_EDIT' });
+          return;
+        }
+        const text = typeof body.text === 'string' ? body.text : '';
+        if (!text.trim()) {
+          sendApiError(res, 400, 'Provide the edited message text in `text`.', { code: 'EMPTY_EDIT' });
+          return;
+        }
+        if (typeof runPageEdit !== 'function') {
+          sendApiError(res, 503, 'Open-chat editing is not available. Restart JaniTavern before editing the open chat.', {
+            code: 'PAGE_EDIT_UNAVAILABLE',
+          });
+          return;
+        }
+        if (current.sendNewChat !== false) {
+          sendApiError(res, 409, 'Turn off "Start a new JanitorAI chat for every prompt" in JaniTavern Settings or JaniTavern Extra\'s JaniTavern settings to edit the open JanitorAI chat.', {
+            code: 'OPEN_CHAT_DISABLED',
+          });
+          return;
+        }
+        await handleEdit(req, res, { text, runPageEdit, queue, onLog, onConsole });
         return;
       }
 
@@ -633,6 +718,64 @@ function isAuthorized(req, apiKey) {
   const bearer = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
   const supplied = bearer || req.headers['x-api-key'] || req.headers['api-key'] || '';
   return supplied === apiKey;
+}
+
+async function handleEdit(req, res, { text, runPageEdit, queue, onLog, onConsole }) {
+  const abort = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) abort.abort();
+  });
+  const startedAt = Date.now();
+  try {
+    const result = await queue.run(() => runPageEdit({ text, signal: abort.signal }), abort.signal);
+    if (abort.signal.aborted) return;
+    const finalText = typeof result?.text === 'string' ? result.text : text;
+    const changed = typeof result?.changed === 'boolean' ? result.changed : finalText !== text;
+    const chatId = result?.chatId == null ? null : String(result.chatId);
+    const durationMs = result?.durationMs ?? Date.now() - startedAt;
+    onLog(
+      'info',
+      `Edited the latest JanitorAI reply from SillyTavern (${finalText.length} chars${changed ? '' : ', no change'}${chatId ? `, chat ${chatId}` : ''}).`,
+    );
+    onConsole({
+      kind: 'edit',
+      tone: 'ok',
+      title: 'JanitorAI reply edited from SillyTavern',
+      reply: finalText,
+      details: [
+        { label: 'Duration', value: formatDuration(durationMs) },
+        ...(chatId ? [{ label: 'JanitorAI chat', value: chatId }] : []),
+        { label: 'Result', value: changed ? 'Message updated' : 'Text was already identical' },
+        { label: 'Source', value: 'Live Edit in JaniTavern Extra' },
+      ],
+    });
+    sendJson(res, 200, {
+      ok: true,
+      text: finalText,
+      changed,
+      chatId,
+      durationMs,
+    });
+  } catch (err) {
+    if (abort.signal.aborted || err?.name === 'AbortError') {
+      onLog('info', 'Live Edit was cancelled.');
+      onConsole({
+        kind: 'notice',
+        title: 'Live Edit cancelled',
+        details: [{ label: 'Duration', value: formatDuration(Date.now() - startedAt) }],
+      });
+      return;
+    }
+    onLog('error', `Live Edit failed: ${err.message}`);
+    onConsole({
+      kind: 'error',
+      title: 'Live Edit failed',
+      error: err.message,
+      details: [{ label: 'Duration', value: formatDuration(Date.now() - startedAt) }],
+    });
+    const payload = publicErrorPayload(err);
+    sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+  }
 }
 
 async function handleHelper(req, res, { runHelper, queue, onLog, onConsole, onEffective }) {
@@ -756,9 +899,13 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
   const sendWholePrompt = settings.sendWholePrompt === true;
   const sendInOpenChat = settings.sendNewChat === false;
   const regenerate = sendInOpenChat && consumeRegenerateArm(openChatState);
-  if (!sendInOpenChat && openChatState) openChatState.regenerateArmedAt = 0;
+  const continueReply = sendInOpenChat && !regenerate && consumeContinueArm(openChatState);
+  if (!sendInOpenChat && openChatState) {
+    openChatState.regenerateArmedAt = 0;
+    openChatState.continueArmedAt = 0;
+  }
   const prompt = sendWholePrompt ? buildWholePrompt(body.messages) : extractPrompt(body.messages);
-  if (!prompt && !regenerate) {
+  if (!prompt && !regenerate && !continueReply) {
     sendApiError(
       res,
       400,
@@ -785,7 +932,7 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
   }
   const generate = (args) => {
     if (!sendInOpenChat) return bridge.generate(args);
-    return runPageChat({ ...args, regenerate });
+    return runPageChat({ ...args, regenerate, continue: continueReply });
   };
   const overrides = {};
   if (settings.syncGenerationSettings) {
@@ -798,16 +945,27 @@ async function handleChatCompletions(req, res, { bridge, queue, getSettings, onL
   const startedAt = Date.now();
   onConsole({
     kind: 'prompt',
-    title: regenerate ? 'Swipe requested in JanitorAI' : 'Prompt sent to JanitorAI',
-    prompt: prompt || (regenerate ? 'Regenerate the last JanitorAI reply in the open chat' : ''),
+    title: continueReply
+      ? 'Continue requested in JanitorAI'
+      : regenerate
+        ? 'Swipe requested in JanitorAI'
+        : 'Prompt sent to JanitorAI',
+    prompt: continueReply
+      ? 'Continue the last JanitorAI reply in the open chat'
+      : prompt
+        || (regenerate
+          ? 'Regenerate the last JanitorAI reply in the open chat'
+          : ''),
     details: [
       { label: 'Channel', value: 'SillyTavern chat completion' },
       {
         label: 'Chat mode',
         value: sendInOpenChat
-          ? regenerate
-            ? 'Regenerate the last reply in the open JanitorAI chat'
-            : 'Send in the open JanitorAI chat'
+          ? continueReply
+            ? 'Continue the last reply in the open JanitorAI chat'
+            : regenerate
+              ? 'Regenerate the last reply in the open JanitorAI chat'
+              : 'Send in the open JanitorAI chat'
           : 'Start a new JanitorAI chat',
       },
       { label: 'Prompt mode', value: sendWholePrompt ? 'Whole SillyTavern prompt' : 'Latest message' },

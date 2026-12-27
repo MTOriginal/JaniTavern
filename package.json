@@ -1,6 +1,6 @@
 {
   "name": "janitavern",
-  "version": "0.1.105",
+  "version": "0.1.106",
   "private": true,
   "description": "Local desktop bridge that connects SillyTavern to JanitorAI through an OpenAI-compatible endpoint.",
   "author": "MTOriginal",

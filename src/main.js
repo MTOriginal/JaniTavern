@@ -255,6 +255,32 @@ function findReactStoreScript() {
   `;
 }
 
+function continuationSuffix(fullRaw, baselineRaw) {
+  const full = String(fullRaw ?? '');
+  const baseline = String(baselineRaw ?? '');
+  if (!baseline) return full;
+  if (full.startsWith(baseline)) return full.slice(baseline.length);
+  const trimEndBaseline = baseline.replace(/\s+$/, '');
+  if (trimEndBaseline && full.startsWith(trimEndBaseline)) return full.slice(trimEndBaseline.length);
+  const trimmedBaseline = baseline.trim();
+  if (trimmedBaseline) {
+    const trimmedFullStart = full.trimStart();
+    if (trimmedFullStart.startsWith(trimmedBaseline)) {
+      const offset = full.length - trimmedFullStart.length;
+      return full.slice(offset + trimmedBaseline.length);
+    }
+    const index = full.indexOf(trimmedBaseline);
+    if (index >= 0) return full.slice(index + trimmedBaseline.length);
+  }
+  let common = 0;
+  const limit = Math.min(full.length, baseline.length);
+  while (common < limit && full[common] === baseline[common]) common += 1;
+  if (common > 0 && common >= Math.min(limit, Math.floor(trimmedBaseline.length * 0.8))) {
+    return full.slice(common);
+  }
+  return null;
+}
+
 const READ_PAGE_GENERATION_SCRIPT = `(() => {
   try {
     ${findReactStoreScript()}
@@ -806,11 +832,92 @@ function pageChatRegenerateScript() {
   })()`;
 }
 
+function pageChatContinueScript() {
+  return `(async () => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    const findButton = (text) => [...document.querySelectorAll('button')].find((b) => visible(b) && (b.innerText || '').trim() === text);
+    const textarea = document.querySelector('[data-chat-composer] textarea') || document.querySelector('textarea');
+    const composer = textarea?.closest('[data-chat-composer]') || document.querySelector('[data-chat-composer]');
+    if (!textarea || !composer) {
+      return { ok: false, code: 'NO_COMPOSER', message: 'The open JanitorAI page has no chat composer. Open a character chat and try again.' };
+    }
+    ${findReactStoreScript()}
+    const stores = findStores();
+    const chatStore = stores.chatStore;
+    const generation = chatStore?.generationStore ?? null;
+    const input = chatStore?.inputStore ?? null;
+    const messagesStore = chatStore?.messagesStore ?? null;
+    if (!chatStore || !chatStore.isChatReady || chatStore.chatInfo?.chat?.id == null) {
+      return { ok: false, code: 'NO_CHAT', message: 'The JanitorAI chat is not ready yet. Wait for it to finish loading, then try again.' };
+    }
+    const stopVisible = [...document.querySelectorAll('button')].some(
+      (b) => visible(b) && (String(b.className || '').includes('stopButton') || (b.innerText || '').trim() === 'Stop'),
+    );
+    if (generation?.isGenerationProcessing || generation?.isBusy || input?.showStopButton || messagesStore?.isMessageProcessing || stopVisible || findButton('Keep') || findButton('Stop')) {
+      return { ok: false, code: 'BUSY', message: 'JanitorAI is busy in the open chat. Wait for the current action to finish, then try again.' };
+    }
+    const messages = Array.isArray(messagesStore?.messages) ? messagesStore.messages : [];
+    const lastEntry = messages.at(-1);
+    const group = Array.isArray(lastEntry) ? lastEntry : lastEntry ? [lastEntry] : [];
+    const rawIndex = messagesStore?.lastMessageIndex;
+    const activeIndex = Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex < group.length ? rawIndex : 0;
+    let lastBot = group[activeIndex];
+    if (!lastBot || !lastBot.is_bot) {
+      lastBot = group.find((message) => message && message.is_bot && message.is_main !== false)
+        || group.find((message) => message && message.is_bot)
+        || null;
+    }
+    if (!lastBot || typeof lastBot.message !== 'string') {
+      return { ok: false, code: 'NO_CONTINUE', message: 'There is no JanitorAI reply in the latest message to continue.' };
+    }
+    const wrappers = [...document.querySelectorAll('[class*="messageDisplayWrapper"]')].filter(visible);
+    const wrapper = wrappers.at(-1) || null;
+    const actionAreas = wrapper ? [...wrapper.querySelectorAll('[class*="messageFooterActions"]')] : [];
+    const actionButtons = actionAreas.flatMap((area) =>
+      [...area.querySelectorAll('button[class*="controlPanelButton"]')].filter((b) => visible(b) && !b.disabled),
+    );
+    const buttonLabel = (b) => String((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.innerText || '')).trim();
+    const continueButton = actionButtons.find((b) => /continue/i.test(buttonLabel(b)))
+      || actionButtons.find((b) => !/delete/i.test(buttonLabel(b)))
+      || null;
+    let method = 'button';
+    if (!continueButton) {
+      method = 'store';
+      if (typeof messagesStore?.canBeContinued === 'function' && !messagesStore.canBeContinued(lastBot)) {
+        return { ok: false, code: 'NO_CONTINUE', message: 'JanitorAI cannot continue this reply. Wait for the latest reply to finish, then try again.' };
+      }
+      if (typeof messagesStore?.continueMessage !== 'function') {
+        return { ok: false, code: 'NO_CONTINUE', message: 'Could not find the Continue button on the latest JanitorAI reply. Wait for the chat to finish loading, then try again.' };
+      }
+    }
+    const chatId = chatStore.chatInfo?.chat?.id;
+    const baseline = {
+      ok: true,
+      action: 'continue',
+      mode: 'continue',
+      method,
+      baselineCount: messages.length,
+      baselineLastCount: group.length,
+      baselineMessageId: lastBot.id ?? null,
+      baselineText: lastBot.message,
+      chatId: chatId == null ? null : String(chatId),
+    };
+    if (continueButton) {
+      continueButton.click();
+    } else {
+      Promise.resolve(messagesStore.continueMessage(lastBot, false)).catch(() => {});
+    }
+    return baseline;
+  })()`;
+}
+
 function pageChatStatusScript(baseline) {
   const info = typeof baseline === 'number' ? { baselineCount: baseline } : baseline ?? {};
   const count = Number.isInteger(info.baselineCount) && info.baselineCount >= 0 ? info.baselineCount : 0;
-  const mode = info.mode === 'alternative' ? 'alternative' : 'new';
+  const mode = info.mode === 'alternative' ? 'alternative' : info.mode === 'continue' ? 'continue' : 'new';
   const lastCount = Number.isInteger(info.baselineLastCount) && info.baselineLastCount >= 0 ? info.baselineLastCount : 0;
+  const continueMessageId = info.baselineMessageId ?? null;
   return `(() => {
     try {
       const visible = (el) => !!el && el.getClientRects().length > 0;
@@ -845,7 +952,27 @@ function pageChatStatusScript(baseline) {
         const entry = Array.isArray(lastGroup) ? lastGroup[Math.min(currentLastIndex, lastGroup.length - 1)] : lastGroup;
         if (entry && entry.is_bot && typeof entry.message === 'string' && entry.message) alternativeMessage = entry;
       }
-      const replyMessage = ${JSON.stringify(mode)} === 'alternative' ? alternativeMessage : newMessage;
+      let continueMessage = null;
+      if (${JSON.stringify(mode)} === 'continue') {
+        const wantedId = ${JSON.stringify(continueMessageId)};
+        const allMessages = [];
+        for (const entry of messages) {
+          const list = Array.isArray(entry) ? entry : [entry];
+          for (const message of list) {
+            if (message) allMessages.push(message);
+          }
+        }
+        if (wantedId != null) continueMessage = allMessages.find((message) => message.id === wantedId) || null;
+        if (!continueMessage) {
+          const last = messages.at(-1);
+          const list = Array.isArray(last) ? last : last ? [last] : [];
+          const rawIdx = messagesStore?.lastMessageIndex;
+          const idx = Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < list.length ? rawIdx : 0;
+          continueMessage = (list[idx] && list[idx].is_bot ? list[idx] : list.find((message) => message && message.is_bot)) || null;
+        }
+        if (continueMessage && typeof continueMessage.message !== 'string') continueMessage = null;
+      }
+      const replyMessage = ${JSON.stringify(mode)} === 'continue' ? continueMessage : ${JSON.stringify(mode)} === 'alternative' ? alternativeMessage : newMessage;
       const alerts = [...document.querySelectorAll('[role="alert"], [class*="toast"]')]
         .filter(visible)
         .map((el) => (el.innerText || '').trim())
@@ -904,6 +1031,165 @@ function pageChatCancelScript() {
   })()`;
 }
 
+function pageEditScript(text) {
+  const editedText = JSON.stringify(text);
+  return `(async () => {
+    const text = ${editedText};
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    const findButton = (label) => [...document.querySelectorAll('button')].find((b) => visible(b) && (b.innerText || '').trim() === label);
+    const textarea = document.querySelector('[data-chat-composer] textarea') || document.querySelector('textarea');
+    const composer = textarea?.closest('[data-chat-composer]') || document.querySelector('[data-chat-composer]');
+    if (!textarea || !composer) {
+      return { ok: false, code: 'NO_COMPOSER', message: 'The open JanitorAI page has no chat composer. Open a character chat and try again.' };
+    }
+    ${findReactStoreScript()}
+    const stores = findStores();
+    const chatStore = stores.chatStore;
+    const generation = chatStore?.generationStore ?? null;
+    const input = chatStore?.inputStore ?? null;
+    const messagesStore = chatStore?.messagesStore ?? null;
+    const editorStore = chatStore?.messageEditorStore ?? null;
+    if (!chatStore || !chatStore.isChatReady || chatStore.chatInfo?.chat?.id == null) {
+      return { ok: false, code: 'NO_CHAT', message: 'The JanitorAI chat is not ready yet. Wait for it to finish loading, then try again.' };
+    }
+    const stopVisible = [...document.querySelectorAll('button')].some(
+      (b) => visible(b) && (String(b.className || '').includes('stopButton') || (b.innerText || '').trim() === 'Stop'),
+    );
+    if (generation?.isGenerationProcessing || generation?.isBusy || input?.showStopButton || messagesStore?.isMessageProcessing || stopVisible || findButton('Keep') || findButton('Stop')) {
+      return { ok: false, code: 'BUSY', message: 'JanitorAI is busy in the open chat. Wait for the current action to finish, then try again.' };
+    }
+    if (editorStore?.isOpen) {
+      return { ok: false, code: 'EDITOR_OPEN', message: 'Close the open JanitorAI message editor before using Live Edit.' };
+    }
+    const messages = Array.isArray(messagesStore?.messages) ? messagesStore.messages : [];
+    const lastEntry = messages.at(-1);
+    const group = Array.isArray(lastEntry) ? lastEntry : lastEntry ? [lastEntry] : [];
+    const rawIndex = messagesStore?.lastMessageIndex;
+    const activeIndex = Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex < group.length ? rawIndex : 0;
+    let target = group[activeIndex];
+    if (!target || !target.is_bot) {
+      target = group.find((message) => message && message.is_bot && message.is_main !== false)
+        || group.find((message) => message && message.is_bot)
+        || null;
+    }
+    if (!target || typeof target.message !== 'string') {
+      return { ok: false, code: 'NO_MESSAGE', message: 'There is no JanitorAI reply in the latest message to edit.' };
+    }
+    if (typeof messagesStore?.canEditMessage === 'function' && !messagesStore.canEditMessage(target)) {
+      return { ok: false, code: 'NOT_EDITABLE', message: 'JanitorAI cannot edit the latest reply in this chat right now.' };
+    }
+    const chatId = chatStore.chatInfo?.chat?.id;
+    const chatIdString = chatId == null ? null : String(chatId);
+    const previousText = target.message;
+    const wrappers = [...document.querySelectorAll('[class*="messageDisplayWrapper"]')].filter(visible);
+    const wrapper = wrappers.at(-1) || null;
+    const controls = wrapper?.querySelector('[class*="messageControls"]') || null;
+    const controlButtons = controls
+      ? [...controls.querySelectorAll('button[class*="controlPanelButton"]')].filter((b) => visible(b) && !b.disabled)
+      : [];
+    const buttonLabel = (b) => String((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
+    const editButton = controlButtons.find((b) => /edit/i.test(buttonLabel(b)))
+      || controlButtons.find((b) => !/delete/i.test(buttonLabel(b)))
+      || null;
+    let method = 'store';
+    if (editButton) {
+      method = 'button';
+      editButton.click();
+    } else {
+      if (!editorStore || typeof editorStore.open !== 'function') {
+        return { ok: false, code: 'NO_EDIT_BUTTON', message: 'Could not find the Edit button on the latest JanitorAI reply. Wait for the chat to finish loading, then try again.' };
+      }
+      const opened = editorStore.open(target, target.message, 0, null);
+      if (opened === false) {
+        return { ok: false, code: 'NO_EDITOR', message: 'JanitorAI did not open the message editor. Wait for the chat to finish loading, then try again.' };
+      }
+    }
+    const findEditorTextarea = () => {
+      const fields = [...document.querySelectorAll('[class*="editor"] textarea, textarea[class*="_input_"]')]
+        .filter((el) => visible(el) && !el.closest('[data-chat-composer]'));
+      return fields[0] || null;
+    };
+    let editorTextarea = null;
+    let storeReady = false;
+    for (let i = 0; i < 60; i += 1) {
+      editorTextarea = findEditorTextarea();
+      storeReady = !editorStore || (editorStore.isOpen && editorStore.messageId != null && String(editorStore.messageId) === String(target.id));
+      if (editorTextarea && storeReady) break;
+      await sleep(50);
+    }
+    if (!editorTextarea || !storeReady) {
+      return { ok: false, code: 'NO_EDITOR', message: 'JanitorAI did not open the message editor. Wait for the chat to finish loading, then try again.' };
+    }
+    const valueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    if (typeof valueSetter !== 'function') {
+      return { ok: false, code: 'NO_EDITOR', message: 'Could not update the JanitorAI editor text.' };
+    }
+    editorTextarea.focus();
+    valueSetter.call(editorTextarea, text);
+    try {
+      editorTextarea.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+    } catch {
+      editorTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    const findSaveButton = () => {
+      const buttons = [...document.querySelectorAll('button')].filter((b) => visible(b) && !b.disabled);
+      const headerSave = buttons.find((b) => String(b.className || '').includes('headerSave'));
+      if (headerSave) return headerSave;
+      const bottomSave = buttons.find((b) => {
+        const name = String(b.className || '');
+        if (name.includes('headerSave')) return false;
+        return Boolean(b.closest('[class*="buttons"]')) && /save/i.test(name);
+      });
+      if (bottomSave) return bottomSave;
+      return buttons.find((b) => /save/i.test(buttonLabel(b)) && !/cancel/i.test(buttonLabel(b))) || null;
+    };
+    let saveButton = null;
+    for (let i = 0; i < 60; i += 1) {
+      saveButton = findSaveButton();
+      if (saveButton) break;
+      await sleep(50);
+    }
+    if (!saveButton) {
+      return { ok: false, code: 'NO_SAVE_BUTTON', message: 'JanitorAI did not enable the Save button in the message editor. Check the edited text and try again.' };
+    }
+    saveButton.click();
+    const deadline = Date.now() + 20000;
+    let saved = false;
+    while (Date.now() < deadline) {
+      await sleep(100);
+      const openStore = Boolean(editorStore && editorStore.isOpen && editorStore.messageId != null && String(editorStore.messageId) === String(target.id));
+      const openDom = Boolean(findEditorTextarea());
+      if (editorStore) {
+        if (!openStore && !editorStore.isSaving) {
+          saved = true;
+          break;
+        }
+      } else if (!openDom) {
+        saved = true;
+        break;
+      }
+    }
+    if (!saved) {
+      return { ok: false, code: 'EDIT_SAVE_FAILED', message: 'JanitorAI did not finish saving the edited message. Check the JanitorAI window and try again.' };
+    }
+    let currentTarget = target;
+    if (typeof messagesStore?.findMessageById === 'function' && target.id != null) {
+      currentTarget = messagesStore.findMessageById(target.id) || target;
+    }
+    const finalText = typeof currentTarget.message === 'string' ? currentTarget.message : previousText;
+    return {
+      ok: true,
+      chatId: chatIdString,
+      messageId: target.id ?? null,
+      method,
+      changed: finalText !== previousText,
+      text: finalText,
+      previousText,
+    };
+  })()`;
+}
+
 function pageChatGeneration(status) {
   if (!status?.generation) return null;
   return {
@@ -927,29 +1213,42 @@ async function waitForPendingChatNavigation() {
   });
 }
 
-async function runPageChat({ prompt, signal, onDelta, regenerate = false, onStarted } = {}) {
+async function runPageChat({ prompt, signal, onDelta, regenerate = false, continue: continueReply = false, onStarted } = {}) {
+  const isContinue = Boolean(continueReply) && !regenerate;
   const text = typeof prompt === 'string' ? prompt.trim() : '';
-  if (!text && !regenerate) throw new BridgeError('The request has no user prompt.', { code: 'EMPTY_PROMPT', status: 400 });
+  if (!text && !regenerate && !isContinue) throw new BridgeError('The request has no user prompt.', { code: 'EMPTY_PROMPT', status: 400 });
   await waitForPendingChatNavigation();
   const contents = findHelperContents();
   if (!contents) {
     throw new BridgeError(
-      regenerate
-        ? 'Open a character chat in the JanitorAI window before regenerating a reply in the open chat.'
-        : 'Open a character chat in the JanitorAI window before sending a prompt in the open chat.',
+      isContinue
+        ? 'Open a character chat in the JanitorAI window before continuing a reply in the open chat.'
+        : regenerate
+          ? 'Open a character chat in the JanitorAI window before regenerating a reply in the open chat.'
+          : 'Open a character chat in the JanitorAI window before sending a prompt in the open chat.',
       { code: 'NO_JANI_PAGE', status: 409 },
     );
   }
 
+  const startScript = isContinue
+    ? pageChatContinueScript()
+    : regenerate
+      ? pageChatRegenerateScript()
+      : pageChatStartScript(text);
   const started = await contents
-    .executeJavaScript(regenerate ? pageChatRegenerateScript() : pageChatStartScript(text), false)
+    .executeJavaScript(startScript, false)
     .catch((err) => ({ ok: false, code: 'PAGE_SCRIPT_ERROR', message: `Could not control the JanitorAI page: ${err.message}` }));
   if (!started?.ok) {
     throw new BridgeError(
-      started?.message || (regenerate ? 'Could not regenerate the last reply in the open JanitorAI chat.' : 'Could not send the prompt in the open JanitorAI chat.'),
+      started?.message
+        || (isContinue
+          ? 'Could not continue the last reply in the open JanitorAI chat.'
+          : regenerate
+            ? 'Could not regenerate the last reply in the open JanitorAI chat.'
+            : 'Could not send the prompt in the open JanitorAI chat.'),
       {
         code: started?.code ?? 'PAGE_CHAT_START_FAILED',
-        status: started?.code === 'BUSY' || started?.code === 'NO_REGENERATE' ? 409 : 502,
+        status: ['BUSY', 'NO_REGENERATE', 'NO_CONTINUE'].includes(started?.code) ? 409 : 502,
       },
     );
   }
@@ -966,6 +1265,7 @@ async function runPageChat({ prompt, signal, onDelta, regenerate = false, onStar
   };
 
   try {
+    const baselineContinuation = isContinue ? String(started.baselineText ?? '') : '';
     let sawActivity = false;
     let sawBusy = false;
     let idleSince = null;
@@ -973,6 +1273,7 @@ async function runPageChat({ prompt, signal, onDelta, regenerate = false, onStar
     let candidateSince = null;
     let lastAlert = null;
     let completed = null;
+    let completedContinuation = null;
     let emitted = '';
     const forwardVisible = (next) => {
       if (!next) return;
@@ -990,14 +1291,16 @@ async function runPageChat({ prompt, signal, onDelta, regenerate = false, onStar
         throw aborted;
       }
       if (contents.isDestroyed()) {
-        throw new BridgeError('The JanitorAI window closed while the prompt was running.', {
-          code: 'PAGE_CLOSED',
-          status: 409,
-        });
+        throw new BridgeError(
+          isContinue
+            ? 'The JanitorAI window closed while the continuation was running.'
+            : 'The JanitorAI window closed while the prompt was running.',
+          { code: 'PAGE_CLOSED', status: 409 },
+        );
       }
       if (Date.now() - startedAt > PAGE_CHAT_TIMEOUT_MS) {
         throw new BridgeError(
-          `JanitorAI did not finish the reply within ${Math.round(PAGE_CHAT_TIMEOUT_MS / 60000)} minutes.`,
+          `JanitorAI did not finish the ${isContinue ? 'continuation' : 'reply'} within ${Math.round(PAGE_CHAT_TIMEOUT_MS / 60000)} minutes.`,
           { code: 'PAGE_CHAT_TIMEOUT', status: 504 },
         );
       }
@@ -1009,12 +1312,14 @@ async function runPageChat({ prompt, signal, onDelta, regenerate = false, onStar
           baselineCount: started.baselineCount,
           mode: started.mode,
           baselineLastCount: started.baselineLastCount,
+          baselineText: started.baselineText,
+          baselineMessageId: started.baselineMessageId,
         }), false)
         .catch((err) => ({ ok: false, message: err.message }));
       if (!status?.ok) {
         if (contents.isDestroyed()) continue;
         throw new BridgeError(
-          `Could not read the JanitorAI chat while the prompt was running: ${status?.message ?? 'unknown error'}`,
+          `Could not read the JanitorAI chat while the ${isContinue ? 'continuation' : 'prompt'} was running: ${status?.message ?? 'unknown error'}`,
           { code: status?.code ?? 'PAGE_CHAT_STATUS_FAILED', status: 502 },
         );
       }
@@ -1025,6 +1330,54 @@ async function runPageChat({ prompt, signal, onDelta, regenerate = false, onStar
         });
       }
       if (status.alerts?.length) lastAlert = status.alerts[0];
+
+      if (isContinue) {
+        const suffix = continuationSuffix(status.replyMessage?.message ?? '', baselineContinuation);
+        if (suffix != null && suffix.length > 0) {
+          sawActivity = true;
+          if (status.busy) {
+            sawBusy = true;
+            idleSince = null;
+          }
+          if (suffix !== candidateRaw) {
+            candidateRaw = suffix;
+            candidateSince = Date.now();
+            forwardVisible(streamThinkContent(suffix));
+          }
+          if (!status.busy && candidateSince != null && Date.now() - candidateSince >= 400) {
+            completed = status;
+            completedContinuation = suffix;
+            break;
+          }
+          continue;
+        }
+
+        if (status.busy) {
+          sawBusy = true;
+          sawActivity = true;
+          idleSince = null;
+          candidateRaw = null;
+          candidateSince = null;
+          continue;
+        }
+
+        if (sawBusy || sawActivity || candidateRaw != null) {
+          if (idleSince == null) idleSince = Date.now();
+          else if (Date.now() - idleSince >= 1500) {
+            const alert = status.alerts?.[0] ?? lastAlert;
+            throw new BridgeError(
+              alert ? `JanitorAI error: ${alert}` : 'JanitorAI stopped the continuation without returning new text.',
+              { code: alert ? 'PAGE_CHAT_ERROR' : 'PAGE_CHAT_FAILED', status: 502 },
+            );
+          }
+        } else if (Date.now() - startedAt > 6000) {
+          throw new BridgeError(
+            'JanitorAI did not start continuing the reply in the open chat. Check the JanitorAI window.',
+            { code: 'PAGE_CHAT_NOT_STARTED', status: 502 },
+          );
+        }
+        continue;
+      }
 
       if (status.replyMessage?.message) {
         sawActivity = true;
@@ -1072,14 +1425,15 @@ async function runPageChat({ prompt, signal, onDelta, regenerate = false, onStar
       }
     }
 
-    const { content, thinking } = splitThinkContent(completed.replyMessage.message);
+    const replyRaw = isContinue ? (completedContinuation ?? '') : completed.replyMessage.message;
+    const { content, thinking } = splitThinkContent(replyRaw);
     forwardVisible(content);
     const finalContent = content || emitted;
     if (!finalContent) {
-      throw new BridgeError('JanitorAI finished the reply but the message was empty.', {
-        code: 'EMPTY_PAGE_REPLY',
-        status: 502,
-      });
+      throw new BridgeError(
+        isContinue ? 'JanitorAI finished the continuation but no new text was added.' : 'JanitorAI finished the reply but the message was empty.',
+        { code: isContinue ? 'EMPTY_PAGE_CONTINUATION' : 'EMPTY_PAGE_REPLY', status: 502 },
+      );
     }
     if (completed.chatId && target?.chatId !== completed.chatId) {
       target = {
@@ -1106,6 +1460,49 @@ async function runPageChat({ prompt, signal, onDelta, regenerate = false, onStar
     await cancel();
     throw err;
   }
+}
+
+async function runPageEdit({ text, signal } = {}) {
+  const editedText = typeof text === 'string' ? text : '';
+  if (!editedText.trim()) throw new BridgeError('Provide edited message text.', { code: 'EMPTY_EDIT', status: 400 });
+  if (signal?.aborted) {
+    const aborted = new Error('Aborted');
+    aborted.name = 'AbortError';
+    throw aborted;
+  }
+  await waitForPendingChatNavigation();
+  if (signal?.aborted) {
+    const aborted = new Error('Aborted');
+    aborted.name = 'AbortError';
+    throw aborted;
+  }
+  const contents = findHelperContents();
+  if (!contents) {
+    throw new BridgeError(
+      'Open a character chat in the JanitorAI window before editing a reply in the open chat.',
+      { code: 'NO_JANI_PAGE', status: 409 },
+    );
+  }
+  const startedAt = Date.now();
+  const result = await contents
+    .executeJavaScript(pageEditScript(editedText), false)
+    .catch((err) => ({ ok: false, code: 'PAGE_SCRIPT_ERROR', message: `Could not control the JanitorAI page: ${err.message}` }));
+  if (!result?.ok) {
+    throw new BridgeError(
+      result?.message || 'Could not edit the latest reply in the open JanitorAI chat.',
+      {
+        code: result?.code ?? 'PAGE_EDIT_FAILED',
+        status: ['BUSY', 'EDITOR_OPEN', 'NOT_EDITABLE', 'NO_MESSAGE'].includes(result?.code) ? 409 : 502,
+      },
+    );
+  }
+  return {
+    text: typeof result.text === 'string' ? result.text : editedText,
+    changed: result.changed === true,
+    chatId: result.chatId ?? null,
+    messageId: result.messageId ?? null,
+    durationMs: Date.now() - startedAt,
+  };
 }
 
 async function runPageHelper({ action, draft, signal } = {}) {
@@ -1479,6 +1876,7 @@ async function startServer() {
     syncGenerationSettings: syncGenerationSettingsToJanitor,
     runHelper: runPageHelper,
     runPageChat,
+    runPageEdit,
     getEffectiveSettings: () => ({ ...effectiveAccount }),
   });
   try {
