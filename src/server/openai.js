@@ -337,6 +337,8 @@ export function createOpenAiServer({
   runHelper = null,
   runPageChat = null,
   runPageEdit = null,
+  runNewChat = null,
+  exportCurrentChat = null,
   getEffectiveSettings = null,
 }) {
   const openChatState = { regenerateArmedAt: 0, continueArmedAt: 0 };
@@ -655,6 +657,105 @@ export function createOpenAiServer({
           return;
         }
         await handleEdit(req, res, { text, runPageEdit, queue, onLog, onConsole });
+        return;
+      }
+
+      if (url.pathname === '/jani/new-chat') {
+        const denied = checkExtensionAccess(req, getSettings());
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/new-chat.`, { code: 'method_not_allowed' });
+          return;
+        }
+        if (typeof runNewChat !== 'function') {
+          sendApiError(res, 503, 'Opening a new chat is not available. Restart JaniTavern before using Open New Chat.', {
+            code: 'NEW_CHAT_UNAVAILABLE',
+          });
+          return;
+        }
+        try {
+          const result = await runNewChat();
+          const payload = {
+            ok: true,
+            chatId: result?.chatId == null ? null : String(result.chatId),
+            characterId: result?.characterId ?? null,
+            characterName: result?.characterName ?? '',
+            personaId: result?.personaId ?? null,
+          };
+          onLog('info', `Opened new JanitorAI chat ${payload.chatId ?? 'unknown'} from SillyTavern.`);
+          onConsole({
+            kind: 'new-chat',
+            tone: 'ok',
+            title: 'New JanitorAI chat opened',
+            details: [
+              { label: 'JanitorAI chat', value: payload.chatId ?? 'unknown' },
+              ...(payload.characterName ? [{ label: 'Bot', value: String(payload.characterName) }] : []),
+              { label: 'Source', value: 'Open New Chat in JaniTavern Extra' },
+            ],
+          });
+          sendJson(res, 200, payload);
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          onLog('error', `Open New Chat failed: ${payload.message}`);
+          onConsole({ kind: 'error', title: 'Open New Chat failed', error: payload.message });
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+        }
+        return;
+      }
+
+      if (url.pathname === '/jani/import-current-chat') {
+        const denied = checkExtensionAccess(req, getSettings());
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/import-current-chat.`, { code: 'method_not_allowed' });
+          return;
+        }
+        if (typeof exportCurrentChat !== 'function') {
+          sendApiError(res, 503, 'Importing the current chat is not available. Restart JaniTavern before using Import Current Chat.', {
+            code: 'CHAT_EXPORT_UNAVAILABLE',
+          });
+          return;
+        }
+        try {
+          const result = await exportCurrentChat();
+          const payload = {
+            ok: true,
+            chatId: result?.chatId == null ? null : String(result.chatId),
+            characterId: result?.characterId ?? null,
+            characterName: result?.characterName ?? '',
+            messageCount: Number.isInteger(result?.messageCount) ? result.messageCount : 0,
+            fileName: result?.fileName || 'JanitorAI chat.json',
+            html: typeof result?.html === 'string' ? result.html : '',
+            json: result?.json && typeof result.json === 'object' ? result.json : { messages: [] },
+          };
+          onLog(
+            'info',
+            `Exported JanitorAI chat ${payload.chatId ?? 'unknown'} to HTML and SillyTavern JSON (${payload.messageCount} message(s)).`,
+          );
+          onConsole({
+            kind: 'export',
+            tone: 'ok',
+            title: 'Current JanitorAI chat exported',
+            details: [
+              { label: 'JanitorAI chat', value: payload.chatId ?? 'unknown' },
+              ...(payload.characterName ? [{ label: 'Bot', value: String(payload.characterName) }] : []),
+              { label: 'Messages', value: String(payload.messageCount) },
+              { label: 'Result', value: 'HTML transcript converted to SillyTavern JSON' },
+            ],
+          });
+          sendJson(res, 200, payload);
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          onLog('error', `Import Current Chat failed: ${payload.message}`);
+          onConsole({ kind: 'error', title: 'Import Current Chat failed', error: payload.message });
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+        }
         return;
       }
 

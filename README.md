@@ -62,7 +62,7 @@ In SillyTavern:
 2. JaniTavern reads the Supabase session from its embedded JanitorAI window's cookie jar or page storage, loads your profile and personas, and reads the persona selected in the open JanitorAI chat page.
 3. It creates a new chat for the active character with the selected persona, saves the prompt as a user message, and submits JanitorAI's `/generateAlpha` request using the same body shape as the JanitorAI web app.
 4. Streamed reply text (and reasoning, when present) is forwarded as it arrives and returned as a standard OpenAI streamed or non-streamed completion. The bot reply is saved to the fresh chat on a best-effort basis.
-5. By default, after the reply is saved, the JanitorAI window navigates to the new chat so the latest exchange is on screen and available to the **Write** helper. With **Switch the JanitorAI window to each new chat** off, the reply is still saved to the new chat, but the JanitorAI window stays on the chat that was open and only logs the new chat ID.
+5. By default, once the new chat has been created, the JanitorAI window navigates to it so the latest exchange is on screen and available to the **Write** helper. This still happens when a reply is cancelled mid-stream or fails before it can be saved. With **Switch the JanitorAI window to each new chat** off, the reply is still saved to the new chat, but the JanitorAI window stays on the chat that was open and only logs the new chat ID.
 6. Requests are serialized: one prompt or page helper runs at a time.
 
 The persona picker in JanitorAI changes page state, so JaniTavern reads it again for every request instead of trusting the persona saved on the chat. To use a different bot or persona, switch it in the open JanitorAI window.
@@ -113,8 +113,10 @@ Changes are validated, saved to `settings.json` immediately, logged in the Conso
 
 ### JTavern menu and prompt helpers
 
-JaniTavern Extra adds a single **JTavern** button next to SillyTavern's message box. It opens a compact vertical menu with **Enhance**, **Write**, **Swipe**, and **Continue** actions, plus a **Live Edit** button above the latest character reply:
+JaniTavern Extra adds a single **JTavern** button next to SillyTavern's message box. It opens a compact vertical menu with **Open New Chat** and **Import Current Chat** above a divider, then **Enhance**, **Write**, **Swipe**, and **Continue**, plus a **Live Edit** button above the latest character reply:
 
+- **Open New Chat** calls `POST /jani/new-chat`, which creates a new JanitorAI chat for the current character and persona, updates the active target, and switches the JanitorAI window to it regardless of the **Switch the JanitorAI window to each new chat** setting. SillyTavern also starts a new chat for the selected character.
+- **Import Current Chat** calls `POST /jani/import-current-chat`, which reads the open JanitorAI chat, exports an HTML transcript, and converts it into SillyTavern's JSON chat format. The extension imports the JSON through SillyTavern's `/api/chats/import` endpoint for the selected character and opens the resulting chat.
 - **Enhance** sends the message box text to JaniTavern's `POST /jani/helper` endpoint, which uses JanitorAI's **Enhance my draft** action in the open JanitorAI character chat.
 - **Write** does the same with JanitorAI's **Write something for me** action, using the message box text as the note.
 - **Swipe** arms `POST /jani/regenerate` and starts a new SillyTavern swipe, so JaniTavern clicks JanitorAI's regenerate/next-alternative control and streams the new reply back into SillyTavern.
@@ -128,7 +130,7 @@ For the **Enhance** and **Write** helpers, JaniTavern drives the real JanitorAI 
 3. Waits for the review state, clicks **Keep**, and reads the kept text from the composer.
 4. Returns the kept text to SillyTavern, which places it in the message box only if the box did not change while the helper was running.
 
-Each menu entry can be hidden under **Extensions -> JaniTavern Extra**. The helpers use JanitorAI's own persona and chat context, do not call SillyTavern's prompt generator, and do not add messages to the SillyTavern chat. With the default **Switch the JanitorAI window to each new chat** behavior, **Write** sees the latest response in the new chat instead of only the bot's opening message. If the JanitorAI window stays on the open chat, helpers use whatever conversation is currently open there. If a helper times out or fails, JaniTavern discards the helper result when possible and restores the original JanitorAI composer text. The JanitorAI window must be open on a signed-in character chat. **Swipe**, **Continue**, and **Live Edit** additionally require open-chat mode (**Start a new JanitorAI chat for every prompt** off) and SillyTavern's chat completion to point at JaniTavern.
+Each menu entry can be hidden under **Extensions -> JaniTavern Extra**. The helpers use JanitorAI's own persona and chat context, do not call SillyTavern's prompt generator, and do not add messages to the SillyTavern chat. **Open New Chat** and **Import Current Chat** work in new-chat or open-chat mode, require a single SillyTavern character (not a group), and need JanitorAI open on a signed-in character chat. **Import Current Chat** exports the chat that is open in the JanitorAI window and uses the messages that JanitorAI lists for it; non-selected reply alternatives are skipped and continuation chunks are folded into their reply. With the default **Switch the JanitorAI window to each new chat** behavior, **Write** sees the latest response in the new chat instead of only the bot's opening message. If the JanitorAI window stays on the open chat, helpers use whatever conversation is currently open there. If a helper times out or fails, JaniTavern discards the helper result when possible and restores the original JanitorAI composer text. The JanitorAI window must be open on a signed-in character chat. **Swipe**, **Continue**, and **Live Edit** additionally require open-chat mode (**Start a new JanitorAI chat for every prompt** off) and SillyTavern's chat completion to point at JaniTavern.
 
 ## Control panel
 
@@ -138,14 +140,14 @@ Each menu entry can be hidden under **Extensions -> JaniTavern Extra**. The help
 - **Settings**: the **Settings** button in the header opens a dialog with two groups:
   - **Chat behavior**: **Start a new JanitorAI chat for every prompt** (on by default), **Send SillyTavern Whole Prompt** (off by default; sends every message SillyTavern puts in its request as one prompt instead of only the newest user message, in both new-chat and open-chat modes), and **Switch the JanitorAI window to each new chat** (on by default). The switch option is disabled while new-chat mode is off; its saved value is kept for when new-chat mode is turned back on. These three settings can also be read and changed from the **JaniTavern settings** group in JaniTavern Extra.
   - **Connection**: change the port (1024–65535), set an optional API key, allow LAN connections, and toggle request-based temperature/max-token overrides. Changes apply after **Save settings** and briefly restart the server when the port or LAN binding changes.
-- **Console**: in-memory session log of prompts, replies, helper requests/results, settings sync attempts and errors, and effective temperature, max tokens, and context limit for each reply or helper result, including where each value came from. Each request shows whether it used a new chat or the open JanitorAI chat, whether it sent a prompt, performed an explicitly armed swipe or continuation in the open chat, or saved a Live Edit back to JanitorAI, and whether it sent the latest message or the whole SillyTavern prompt. Entries are capped at 80 and redacted before storage: bearer/basic credentials, JWT-shaped tokens, API-key-shaped strings, and named secrets such as `authorization`, `cookie`, `apiKey`, `openAIKey`, and `reverseProxyKey` are replaced with `[redacted]`. **Copy all** copies a readable transcript; **Clear** empties the list.
+- **Console**: in-memory session log of prompts, replies, helper requests/results, new-chat and chat-export actions, settings sync attempts and errors, and effective temperature, max tokens, and context limit for each reply or helper result, including where each value came from. Each request shows whether it used a new chat or the open JanitorAI chat, whether it sent a prompt, performed an explicitly armed swipe or continuation in the open chat, or saved a Live Edit back to JanitorAI, and whether it sent the latest message or the whole SillyTavern prompt. Entries are capped at 80 and redacted before storage: bearer/basic credentials, JWT-shaped tokens, API-key-shaped strings, and named secrets such as `authorization`, `cookie`, `apiKey`, `openAIKey`, and `reverseProxyKey` are replaced with `[redacted]`. **Copy all** copies a readable transcript; **Clear** empties the list.
 - **Activity**: a short live event log.
 
 ### Using JaniTavern from a phone or another computer
 
 Open **Settings** and tick **Allow connections from other devices on my local network**, then save. The server restarts on `0.0.0.0` and the control panel lists the Base URLs to use from other devices, for example `http://192.168.1.3:7777/v1`. If a device cannot connect, allow JaniTavern through Windows Firewall for private networks.
 
-LAN mode covers chat completions, **JaniTavern Extra** menu actions (including Swipe, Continue, and Live Edit), app settings sync, and generation settings sync. SillyTavern on the other device reads the Base URL from **Chat Completion -> Custom** and uses it for the extension too. If JaniTavern has an API key set, enter the same key in SillyTavern's custom API key field and in **Extensions -> JaniTavern Extra -> JaniTavern API key**; without it the extension endpoints return HTTP 401. Without an API key, LAN mode accepts extension requests from any device that can reach JaniTavern on the network.
+LAN mode covers chat completions, **JaniTavern Extra** menu actions (including Open New Chat, Import Current Chat, Swipe, Continue, and Live Edit), app settings sync, and generation settings sync. SillyTavern on the other device reads the Base URL from **Chat Completion -> Custom** and uses it for the extension too. If JaniTavern has an API key set, enter the same key in SillyTavern's custom API key field and in **Extensions -> JaniTavern Extra -> JaniTavern API key**; without it the extension endpoints return HTTP 401. Without an API key, LAN mode accepts extension requests from any device that can reach JaniTavern on the network.
 
 Enabling LAN mode exposes the endpoint to everyone on your network. Set an API key in JaniTavern and use the same key in SillyTavern before enabling it on a network you do not fully trust, and turn it off when you are done.
 
@@ -173,17 +175,18 @@ Outputs are written to `dist/`:
 
 | Command | Output |
 | --- | --- |
-| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.106.exe` |
-| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.106.exe` |
-| `npm run dist:zip` | `dist/JaniTavern-0.1.106-win-x64.zip` |
+| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.110.exe` |
+| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.110.exe` |
+| `npm run dist:zip` | `dist/JaniTavern-0.1.110-win-x64.zip` |
 
 The version in file names follows `package.json`. The app icon is `src/ui/icon.ico` (Windows/builder/installer) and `src/ui/icon.png` (window and UI favicon).
 
 ## Project layout
 
 - `src/main.js`, `src/preload.cjs`, `src/ui/` — Electron shell, embedded JanitorAI window, page helpers, open-chat page driving, account/settings refresh, console store, and control panel with Settings dialog
-- `src/server/openai.js` — local/LAN server: `/v1/models`, `/v1/chat/completions` (new-chat or open-chat mode), `/health`, `/jani/generation-settings`, `/jani/helper`, and `/jani/regenerate` (extension endpoints are local-only unless LAN mode is enabled)
+- `src/server/openai.js` — local/LAN server: `/v1/models`, `/v1/chat/completions` (new-chat or open-chat mode), `/health`, `/jani/generation-settings`, `/jani/helper`, `/jani/regenerate`, `/jani/continue`, `/jani/edit`, `/jani/new-chat`, and `/jani/import-current-chat` (extension endpoints are local-only unless LAN mode is enabled)
 - `src/bridge.js` — one-prompt-to-one-fresh-chat flow and effective generation metadata
+- `src/chat-export.js` — HTML transcript export, HTML parsing, and SillyTavern JSON conversion for Import Current Chat
 - `src/lib/think.js` — splits reasoning blocks out of page replies and keeps live forward streaming safe around partial tags
 - `src/janitor/` — JanitorAI endpoint constants, auth-aware REST/SSE client, request body builder, account plan/context derivation
 - `src/console.js`, `src/lib/redact.js` — in-memory console entries, clipping, and secret redaction

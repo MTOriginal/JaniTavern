@@ -68,6 +68,8 @@ const KIND_LABELS = {
   'helper-result': 'Helper result',
   settings: 'Settings',
   edit: 'Edit',
+  'new-chat': 'New chat',
+  export: 'Export',
   error: 'Error',
   notice: 'Notice',
 };

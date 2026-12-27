@@ -10,6 +10,7 @@ import { FREE_CONTEXT_LIMIT, PLUS_CONTEXT_LIMIT, deriveAccountPlan } from './jan
 import { sessionFromCookies, sessionFromJson } from './janitor/session.js';
 import { lanUrls } from './network.js';
 import { createConsoleStore } from './console.js';
+import { buildChatExport } from './chat-export.js';
 import { redactText } from './lib/redact.js';
 import { splitThinkContent, streamThinkContent } from './lib/think.js';
 
@@ -1750,11 +1751,81 @@ function navigateJanitorToChat(chatId) {
   return navigation;
 }
 
+async function createNewJanitorChat() {
+  const current = target;
+  if (!current?.characterId) {
+    throw new BridgeError(
+      'Open a character chat in the JanitorAI window before opening a new chat.',
+      { code: 'NO_TARGET', status: 409 },
+    );
+  }
+  const livePersona = await resolvePagePersona(current).catch(() => ({
+    resolved: false,
+    personaId: current.personaId ?? null,
+  }));
+  const selectedPersonaId = livePersona?.resolved ? livePersona.personaId : current.personaId ?? null;
+  const personaIdForNewChat =
+    selectedPersonaId && selectedPersonaId !== 'profile' ? selectedPersonaId : undefined;
+  const created = await client.createChat(current.characterId, { personaId: personaIdForNewChat });
+  const chatId = created?.id ?? created?.chat?.id;
+  if (chatId == null) {
+    throw new BridgeError('JanitorAI did not return a chat id for the new chat.', {
+      code: 'CHAT_NOT_CREATED',
+      status: 502,
+    });
+  }
+
+  let characterName = current.characterName || '';
+  let personaId = personaIdForNewChat ?? null;
+  let size = 0;
+  try {
+    const view = await client.getChat(chatId);
+    characterName = view?.character?.name ?? characterName;
+    personaId = view?.chat?.persona_id ?? personaId;
+    size = Array.isArray(view?.chatMessages) ? view.chatMessages.length : 0;
+  } catch (err) {
+    log('warn', `Could not read new JanitorAI chat ${chatId}: ${err.message}`);
+  }
+
+  target = {
+    chatId: String(chatId),
+    characterId: created?.character_id ?? current.characterId,
+    characterName,
+    personaId,
+    size,
+    detectedAt: Date.now(),
+  };
+  broadcastState();
+  log('info', `Opened new JanitorAI chat ${chatId} for ${characterName || 'JanitorAI character'}.`);
+  navigateJanitorToChat(chatId);
+  return {
+    chatId: String(chatId),
+    characterId: target.characterId,
+    characterName,
+    personaId,
+  };
+}
+
+async function exportCurrentJanitorChat() {
+  const chatId = target?.chatId;
+  if (!chatId) {
+    throw new BridgeError(
+      'Open a character chat in the JanitorAI window before importing it into SillyTavern.',
+      { code: 'NO_TARGET', status: 409 },
+    );
+  }
+  const view = await client.getChat(chatId);
+  if (!view?.chat) {
+    throw new BridgeError('JanitorAI did not return the current chat.', { code: 'CHAT_NOT_FOUND', status: 404 });
+  }
+  return buildChatExport(view, { chatId });
+}
+
 function handleReplySaved(info) {
   if (!info?.chatId) return;
   const chatId = String(info.chatId);
   if (settingsStore.get().redirectToNewChat === false) {
-    log('info', `Reply saved to new JanitorAI chat ${chatId}; the JanitorAI window stays on the open chat.`);
+    log('info', `New JanitorAI chat ${chatId} is ready; the JanitorAI window stays on the open chat.`);
     return;
   }
   target = {
@@ -1877,6 +1948,8 @@ async function startServer() {
     runHelper: runPageHelper,
     runPageChat,
     runPageEdit,
+    runNewChat: createNewJanitorChat,
+    exportCurrentChat: exportCurrentJanitorChat,
     getEffectiveSettings: () => ({ ...effectiveAccount }),
   });
   try {

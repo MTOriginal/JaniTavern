@@ -343,14 +343,14 @@ test('Bridge keeps the reply even when saving it to the chat fails, and applies 
     return { ...view, chat: { ...view.chat, persona_id: 'profile' } };
   };
   const logs = [];
-  let notifications = 0;
+  const notifications = [];
   const bridge = new Bridge({
     client,
     getTarget: () => ({ chatId: 'old', characterId: 'char-1', personaId: null }),
     getConfig: () => ({ janitorConfig: { api: 'janitor', generation_settings: { temperature: 1, max_new_token: 0 } } }),
     onLog: (level, message) => logs.push({ level, message }),
-    onReplySaved: () => {
-      notifications += 1;
+    onReplySaved: (info) => {
+      notifications.push(info);
     },
   });
 
@@ -366,7 +366,71 @@ test('Bridge keeps the reply even when saving it to the chat fails, and applies 
   assert.deepEqual(body.personas, undefined);
   assert.ok(logs.some((l) => l.level === 'warn' && /Could not save the bot reply/.test(l.message)));
   assert.equal(saves, 2);
-  assert.equal(notifications, 0);
+  assert.deepEqual(notifications, [{
+    chatId: 'new-chat',
+    characterId: 'char-1',
+    characterName: 'Bob',
+    personaId: 'profile',
+    messageCount: 2,
+  }]);
+});
+
+test('Bridge still switches the JanitorAI page when generation is cancelled mid-stream', async () => {
+  const { client, calls } = fakeClient({
+    async *streamGenerate({ body }) {
+      calls.push({ name: 'streamGenerate', body });
+      yield { type: 'content', text: 'Partial reply' };
+      const error = new Error('The operation was aborted');
+      error.name = 'AbortError';
+      throw error;
+    },
+  });
+  const notifications = [];
+  const bridge = new Bridge({
+    client,
+    getTarget: () => ({ chatId: 'old', characterId: 'char-1', characterName: 'Old name', personaId: 'persona-1' }),
+    getConfig: () => ({ janitorConfig: {} }),
+    onReplySaved: (info) => notifications.push(info),
+  });
+
+  await assert.rejects(bridge.generate({ prompt: 'hi' }), (err) => err.name === 'AbortError');
+  assert.equal(calls.filter((c) => c.name === 'saveMessage' && c.message.is_bot).length, 0);
+  assert.deepEqual(notifications, [{
+    chatId: 'new-chat',
+    characterId: 'char-1',
+    characterName: 'Bob',
+    personaId: 'persona-1',
+    messageCount: 2,
+  }]);
+});
+
+test('Bridge still notifies when the new chat cannot be loaded after creation', async () => {
+  const { client } = fakeClient({
+    async getChat() {
+      throw new Error('Chat lookup failed');
+    },
+  });
+  const notifications = [];
+  const bridge = new Bridge({
+    client,
+    getTarget: () => ({
+      chatId: 'old',
+      characterId: 'char-2',
+      characterName: 'Fallback Bot',
+      personaId: 'persona-1',
+    }),
+    getConfig: () => ({ janitorConfig: {} }),
+    onReplySaved: (info) => notifications.push(info),
+  });
+
+  await assert.rejects(bridge.generate({ prompt: 'hi' }), /Chat lookup failed/);
+  assert.deepEqual(notifications, [{
+    chatId: 'new-chat',
+    characterId: 'char-2',
+    characterName: 'Fallback Bot',
+    personaId: 'persona-1',
+    messageCount: 0,
+  }]);
 });
 
 test('Bridge keeps the reply when switching the JanitorAI page fails', async () => {

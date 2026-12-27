@@ -1,0 +1,148 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildChatExport,
+  buildChatFileName,
+  buildChatHtml,
+  collectTranscriptMessages,
+  convertChatHtmlToSillyTavernJson,
+  parseChatHtml,
+} from '../src/chat-export.js';
+
+function sampleView() {
+  return {
+    chat: { id: 'chat-42', character_id: 'char-7', persona_id: 'persona-2' },
+    character: { id: 'char-7', name: 'Mira' },
+    personas: [
+      { id: 'persona-1', name: 'Kit' },
+      { id: 'persona-2', name: 'Nino' },
+    ],
+    // Newest-first, as /chats/{id} returns it.
+    chatMessages: [
+      {
+        id: 9,
+        is_bot: true,
+        is_main: true,
+        message: ' part two',
+        metadata: { is_continuation: true },
+        created_at: '2026-12-27T10:03:00Z',
+      },
+      {
+        id: 8,
+        is_bot: true,
+        is_main: false,
+        message: 'Unselected alternative',
+        metadata: {},
+        created_at: '2026-12-27T10:02:00Z',
+      },
+      {
+        id: 7,
+        is_bot: true,
+        is_main: true,
+        message: 'Hello <there> & welcome.',
+        metadata: {},
+        created_at: '2026-12-27T10:01:00Z',
+      },
+      {
+        id: 6,
+        is_message: false,
+        is_bot: false,
+        is_main: true,
+        message: 'Hidden context',
+        metadata: {},
+      },
+      {
+        id: 5,
+        is_bot: false,
+        is_main: true,
+        message: 'Hi Mira!\nSecond line.',
+        metadata: { persona_id: 'persona-1' },
+        created_at: '2026-12-27T10:00:00Z',
+      },
+      {
+        id: 4,
+        is_bot: false,
+        is_main: true,
+        message: 'Earlier greeting',
+        metadata: {},
+        created_at: '2026-12-27T09:59:00Z',
+      },
+      {
+        id: 1,
+        is_bot: true,
+        is_main: true,
+        message: 'Welcome!',
+        metadata: {},
+        created_at: '2026-12-27T09:58:00Z',
+      },
+    ],
+  };
+}
+
+test('collectTranscriptMessages orders oldest-first and folds continuations', () => {
+  const transcript = collectTranscriptMessages(sampleView());
+  assert.deepEqual(
+    transcript.map(({ role, name, text }) => ({ role, name, text })),
+    [
+      { role: 'assistant', name: 'Mira', text: 'Welcome!' },
+      { role: 'user', name: 'Nino', text: 'Earlier greeting' },
+      { role: 'user', name: 'Kit', text: 'Hi Mira!\nSecond line.' },
+      { role: 'assistant', name: 'Mira', text: 'Hello <there> & welcome. part two' },
+    ],
+  );
+  assert.equal(transcript[0].createdAt, '2026-12-27T09:58:00Z');
+  assert.equal(transcript[2].personaId, 'persona-1');
+});
+
+test('HTML export round-trips message text through parsing and converts to SillyTavern JSON', () => {
+  const view = sampleView();
+  const html = buildChatHtml(view, { chatId: 'chat-42', exportedAt: new Date('2026-12-27T12:00:00Z') });
+  assert.match(html, /<!doctype html>/i);
+  assert.match(html, /id="janitavern-chat-data"/);
+  assert.match(html, /Hello &lt;there&gt; &amp; welcome\. part two/);
+
+  const parsed = parseChatHtml(html);
+  assert.equal(parsed.length, 4);
+  assert.equal(parsed[0].role, 'assistant');
+  assert.equal(parsed[2].text, 'Hi Mira!\nSecond line.');
+  assert.equal(parsed[3].text, 'Hello <there> & welcome. part two');
+  assert.equal(parsed[2].personaId, 'persona-1');
+
+  const json = convertChatHtmlToSillyTavernJson(html);
+  assert.deepEqual(json, {
+    messages: [
+      { userId: 0, msg: 'Welcome!' },
+      { userId: 1, msg: 'Earlier greeting' },
+      { userId: 1, msg: 'Hi Mira!\nSecond line.' },
+      { userId: 0, msg: 'Hello <there> & welcome. part two' },
+    ],
+  });
+});
+
+test('parseChatHtml falls back to the embedded data block', () => {
+  const html = '<script type="application/json" id="janitavern-chat-data">'
+    + JSON.stringify({ messages: [
+      { role: 'user', name: 'Sam', text: 'One' },
+      { role: 'assistant', name: 'Bot', text: 'Two' },
+    ] })
+    + '</script>';
+  const parsed = parseChatHtml(html);
+  assert.deepEqual(parsed.map((message) => [message.role, message.name, message.text]), [
+    ['user', 'Sam', 'One'],
+    ['assistant', 'Bot', 'Two'],
+  ]);
+});
+
+test('buildChatExport returns the HTML transcript, JSON chat, count, and a safe file name', () => {
+  const exportedAt = new Date('2026-12-27T12:34:56.789Z');
+  const result = buildChatExport(sampleView(), { chatId: 'chat-42', exportedAt });
+  assert.equal(result.chatId, 'chat-42');
+  assert.equal(result.characterId, 'char-7');
+  assert.equal(result.characterName, 'Mira');
+  assert.equal(result.messageCount, 4);
+  assert.equal(result.fileName, 'Mira - 2026-12-27T12-34-56Z.json');
+  assert.equal(result.json.messages.length, 4);
+  assert.match(result.html, /Mira - JanitorAI chat/);
+
+  assert.equal(buildChatFileName('Bad/Name: "Test"?', exportedAt), 'Bad Name Test - 2026-12-27T12-34-56Z.json');
+});

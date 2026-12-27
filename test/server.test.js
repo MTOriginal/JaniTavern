@@ -1939,3 +1939,181 @@ test('protects /jani/continue and /jani/edit from LAN without the API key', asyn
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('opens a new JanitorAI chat through /jani/new-chat and logs it', async () => {
+  const logs = [];
+  const consoleEntries = [];
+  let calls = 0;
+  let failNext = false;
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false }),
+    runNewChat: async () => {
+      calls += 1;
+      if (failNext) throw new BridgeError('Open a character chat in JanitorAI first.', { code: 'NO_TARGET', status: 409 });
+      return { chatId: 991, characterId: 'char-1', characterName: 'Mira', personaId: 'persona-1' };
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    let res = await fetch(`${base}/jani/new-chat`, { method: 'POST' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      ok: true,
+      chatId: '991',
+      characterId: 'char-1',
+      characterName: 'Mira',
+      personaId: 'persona-1',
+    });
+    assert.equal(calls, 1);
+    assert.ok(logs.some((entry) => entry.level === 'info' && /Opened new JanitorAI chat 991/.test(entry.message)));
+    const entry = consoleEntries.find((item) => item.kind === 'new-chat');
+    assert.equal(entry.title, 'New JanitorAI chat opened');
+    assert.deepEqual(entry.details, [
+      { label: 'JanitorAI chat', value: '991' },
+      { label: 'Bot', value: 'Mira' },
+      { label: 'Source', value: 'Open New Chat in JaniTavern Extra' },
+    ]);
+
+    res = await fetch(`${base}/jani/new-chat`);
+    assert.equal(res.status, 405);
+    assert.equal((await res.json()).error.code, 'method_not_allowed');
+
+    failNext = true;
+    res = await fetch(`${base}/jani/new-chat`, { method: 'POST' });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).error.code, 'NO_TARGET');
+    const failure = consoleEntries.find((item) => item.kind === 'error');
+    assert.equal(failure.title, 'Open New Chat failed');
+    assert.match(failure.error, /Open a character chat in JanitorAI first/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('reports /jani/new-chat as unavailable when no runner is configured', async () => {
+  await withServer(async () => ({ content: 'x', finishReason: 'stop' }), {}, async ({ base }) => {
+    const res = await fetch(`${base}/jani/new-chat`, { method: 'POST' });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'NEW_CHAT_UNAVAILABLE');
+  });
+});
+
+test('exports the current chat as HTML and SillyTavern JSON through /jani/import-current-chat', async () => {
+  const logs = [];
+  const consoleEntries = [];
+  let failNext = false;
+  const exported = {
+    chatId: 'chat-7',
+    characterId: 'char-1',
+    characterName: 'Mira',
+    messageCount: 2,
+    fileName: 'Mira - 2026-12-27T12-00-00Z.json',
+    html: '<!doctype html><html><body>Mira chat</body></html>',
+    json: { messages: [{ userId: 1, msg: 'Hi' }, { userId: 0, msg: 'Hello' }] },
+  };
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false }),
+    exportCurrentChat: async () => {
+      if (failNext) throw new BridgeError('Open a chat before importing it.', { code: 'NO_TARGET', status: 409 });
+      return exported;
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    let res = await fetch(`${base}/jani/import-current-chat`, { method: 'POST' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, ...exported });
+    assert.ok(logs.some((entry) => entry.level === 'info' && /Exported JanitorAI chat chat-7/.test(entry.message)));
+    const entry = consoleEntries.find((item) => item.kind === 'export');
+    assert.equal(entry.title, 'Current JanitorAI chat exported');
+    assert.deepEqual(entry.details, [
+      { label: 'JanitorAI chat', value: 'chat-7' },
+      { label: 'Bot', value: 'Mira' },
+      { label: 'Messages', value: '2' },
+      { label: 'Result', value: 'HTML transcript converted to SillyTavern JSON' },
+    ]);
+
+    res = await fetch(`${base}/jani/import-current-chat`);
+    assert.equal(res.status, 405);
+
+    failNext = true;
+    res = await fetch(`${base}/jani/import-current-chat`, { method: 'POST' });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).error.code, 'NO_TARGET');
+    const failure = consoleEntries.find((item) => item.kind === 'error');
+    assert.equal(failure.title, 'Import Current Chat failed');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('reports /jani/import-current-chat as unavailable when no exporter is configured', async () => {
+  await withServer(async () => ({ content: 'x', finishReason: 'stop' }), {}, async ({ base }) => {
+    const res = await fetch(`${base}/jani/import-current-chat`, { method: 'POST' });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'CHAT_EXPORT_UNAVAILABLE');
+  });
+});
+
+test('protects /jani/new-chat and /jani/import-current-chat from LAN without the API key', async () => {
+  let settings = { apiKey: 'secret-token', allowLan: true, syncGenerationSettings: false };
+  let calls = 0;
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runNewChat: async () => {
+      calls += 1;
+      return { chatId: 'chat-lan', characterId: 'char-1', characterName: 'Mira', personaId: null };
+    },
+    exportCurrentChat: async () => {
+      calls += 1;
+      return {
+        chatId: 'chat-lan',
+        characterId: 'char-1',
+        characterName: 'Mira',
+        messageCount: 0,
+        fileName: 'Mira.json',
+        html: '<!doctype html>',
+        json: { messages: [] },
+      };
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const lanOrigin = 'http://192.168.1.50:8000';
+  try {
+    for (const path of ['/jani/new-chat', '/jani/import-current-chat']) {
+      let res = await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { origin: lanOrigin },
+      });
+      assert.equal(res.status, 401);
+      assert.equal((await res.json()).error.code, 'invalid_api_key');
+
+      res = await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { origin: lanOrigin, authorization: 'Bearer secret-token' },
+      });
+      assert.equal(res.status, 200);
+    }
+    assert.equal(calls, 2);
+
+    settings = { ...settings, allowLan: false };
+    const res = await fetch(`${base}/jani/new-chat`, {
+      method: 'POST',
+      headers: { origin: lanOrigin, authorization: 'Bearer secret-token' },
+    });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error.code, 'LOCAL_ONLY');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

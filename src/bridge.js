@@ -119,140 +119,152 @@ export class Bridge {
     }
     this.onLog('info', `New JanitorAI chat ${chatId} for character ${target.characterId}`);
 
-    const view = await this.client.getChat(chatId);
-    const chat = view?.chat ?? { ...created, id: chatId, character_id: target.characterId };
-    const characterName = view?.character?.name ?? target.characterName ?? '';
-    const activePersona = chat.persona_id
-      ? personas.find((p) => p.id === chat.persona_id) ??
-        (view?.personas ?? []).find((p) => p.id === chat.persona_id)
-      : undefined;
-    const personaMetadata = activePersona
-      ? { persona_avatar: activePersona.avatar, persona_id: activePersona.id, persona_name: activePersona.name }
-      : { persona_id: null };
-
-    // The web client masks appearance on shared source snapshots but keeps the rest for the profiles list.
-    const snapshot = view?.source_snapshot;
-    const snapshotPersonas = Array.isArray(snapshot?.personas)
-      ? snapshot.share_persona
-        ? snapshot.personas
-        : snapshot.personas.map((p) => ({ ...p, appearance: null }))
-      : [];
-
-    const messages = ascending(view?.chatMessages);
-    const localMessage = {
-      character_id: chat.character_id,
-      chat_id: chat.id,
-      is_bot: false,
-      is_main: true,
-      message: text,
-      metadata: personaMetadata,
-    };
-    let saved;
+    let chat = { ...created, id: chatId, character_id: created?.character_id ?? target.characterId };
+    let characterName = target.characterName ?? '';
+    let personaId = personaIdForNewChat ?? null;
+    let messageCount = 0;
     try {
-      saved = await this.client.saveMessage(chat.id, localMessage);
-    } catch (err) {
-      throw new BridgeError(`JanitorAI rejected the prompt message: ${err.message}`, { code: 'SAVE_FAILED' });
-    }
-    const question = { ...localMessage, ...(saved && typeof saved === 'object' ? saved : {}) };
-    if (question.message == null) question.message = text;
-    messages.push(question);
+      const view = await this.client.getChat(chatId);
+      chat = view?.chat ?? chat;
+      characterName = view?.character?.name ?? characterName;
+      const activePersona = chat.persona_id
+        ? personas.find((p) => p.id === chat.persona_id) ??
+          (view?.personas ?? []).find((p) => p.id === chat.persona_id)
+        : undefined;
+      personaId = activePersona?.id ?? chat.persona_id ?? personaIdForNewChat ?? null;
+      const personaMetadata = activePersona
+        ? { persona_avatar: activePersona.avatar, persona_id: activePersona.id, persona_name: activePersona.name }
+        : { persona_id: null };
 
-    const body = buildGenerateBody({
-      userConfig,
-      profile,
-      chat,
-      chatMessages: messages,
-      newMessage: text,
-      personas,
-      snapshotPersonas,
-      characterName,
-    });
-    const personaName = activePersona?.name ?? (chat.persona_id ? null : profile.user_name || profile.name || null);
-    this.onLog('debug', `generateAlpha body: ${body.chatMessages.length} message(s), persona=${personaName ?? 'profile'}`);
-    this.onLog(
-      'info',
-      `JanitorAI generation settings: temperature=${formatSetting(generation.temperature)} (${sources.temperature}), max_tokens=${formatSetting(generation.max_new_token)} (${sources.maxNewTokens})`,
-    );
+      // The web client masks appearance on shared source snapshots but keeps the rest for the profiles list.
+      const snapshot = view?.source_snapshot;
+      const snapshotPersonas = Array.isArray(snapshot?.personas)
+        ? snapshot.share_persona
+          ? snapshot.personas
+          : snapshot.personas.map((p) => ({ ...p, appearance: null }))
+        : [];
 
-    let content = '';
-    let thinking = '';
-    let finishReason = null;
-    let generationRequestId = null;
-    let modelVersion = null;
-    for await (const event of this.client.streamGenerate({ body, signal })) {
-      if (event.type === 'content') {
-        content += event.text;
-        if (typeof onDelta === 'function') onDelta(event.text);
-      } else if (event.type === 'thinking') thinking += event.text;
-      else if (event.type === 'finish') finishReason = event.reason;
-      else if (event.type === 'meta') {
-        generationRequestId = event.generationRequestId ?? generationRequestId;
-        modelVersion = event.modelVersion ?? modelVersion;
-      }
-    }
-    this.onLog('info', `Reply received (${content.length} chars, finish=${finishReason ?? 'none'})`);
-
-    let replySaved = false;
-    if (content.trim()) {
-      // Best effort: keep the fresh JanitorAI chat consistent when the user opens it.
+      const messages = ascending(view?.chatMessages);
+      messageCount = messages.length;
+      const localMessage = {
+        character_id: chat.character_id,
+        chat_id: chat.id,
+        is_bot: false,
+        is_main: true,
+        message: text,
+        metadata: personaMetadata,
+      };
+      let saved;
       try {
-        await this.client.saveMessage(chat.id, {
-          character_id: chat.character_id,
-          chat_id: chat.id,
-          is_bot: true,
-          is_main: true,
-          message: content,
-          rating: null,
-          ...(generationRequestId || modelVersion
-            ? { metadata: botMetadata(generationRequestId, modelVersion) }
-            : {}),
-        });
-        replySaved = true;
+        saved = await this.client.saveMessage(chat.id, localMessage);
       } catch (err) {
-        this.onLog('warn', `Could not save the bot reply to chat ${chat.id}: ${err.message}`);
+        throw new BridgeError(`JanitorAI rejected the prompt message: ${err.message}`, { code: 'SAVE_FAILED' });
       }
-    }
+      const question = { ...localMessage, ...(saved && typeof saved === 'object' ? saved : {}) };
+      if (question.message == null) question.message = text;
+      messages.push(question);
+      messageCount = messages.length;
 
-    if (replySaved && typeof this.onReplySaved === 'function') {
-      try {
-        await this.onReplySaved({
-          chatId: String(chat.id),
-          characterId: chat.character_id ?? target.characterId,
-          characterName,
-          personaId: activePersona?.id ?? chat.persona_id ?? personaIdForNewChat ?? null,
-          messageCount: messages.length + 1,
-        });
-      } catch (err) {
-        this.onLog('warn', `Could not switch the JanitorAI page to chat ${chat.id}: ${err.message}`);
+      const body = buildGenerateBody({
+        userConfig,
+        profile,
+        chat,
+        chatMessages: messages,
+        newMessage: text,
+        personas,
+        snapshotPersonas,
+        characterName,
+      });
+      const personaName = activePersona?.name ?? (chat.persona_id ? null : profile.user_name || profile.name || null);
+      this.onLog('debug', `generateAlpha body: ${body.chatMessages.length} message(s), persona=${personaName ?? 'profile'}`);
+      this.onLog(
+        'info',
+        `JanitorAI generation settings: temperature=${formatSetting(generation.temperature)} (${sources.temperature}), max_tokens=${formatSetting(generation.max_new_token)} (${sources.maxNewTokens})`,
+      );
+
+      let content = '';
+      let thinking = '';
+      let finishReason = null;
+      let generationRequestId = null;
+      let modelVersion = null;
+      for await (const event of this.client.streamGenerate({ body, signal })) {
+        if (event.type === 'content') {
+          content += event.text;
+          if (typeof onDelta === 'function') onDelta(event.text);
+        } else if (event.type === 'thinking') thinking += event.text;
+        else if (event.type === 'finish') finishReason = event.reason;
+        else if (event.type === 'meta') {
+          generationRequestId = event.generationRequestId ?? generationRequestId;
+          modelVersion = event.modelVersion ?? modelVersion;
+        }
       }
-    }
+      this.onLog('info', `Reply received (${content.length} chars, finish=${finishReason ?? 'none'})`);
 
-    return {
-      content,
-      thinking,
-      finishReason: normalizeFinishReason(finishReason),
-      chatId: chat.id,
-      characterName,
-      personaName,
-      generationRequestId,
-      modelVersion,
-      generation: {
-        temperature: numberOrNull(generation.temperature),
-        maxNewTokens: numberOrNull(generation.max_new_token),
-        contextLength,
-        profile: {
-          temperature: numberOrNull(baseGeneration.temperature),
-          maxNewTokens: numberOrNull(baseGeneration.max_new_token),
+      let replySaved = false;
+      if (content.trim()) {
+        // Best effort: keep the fresh JanitorAI chat consistent when the user opens it.
+        try {
+          await this.client.saveMessage(chat.id, {
+            character_id: chat.character_id,
+            chat_id: chat.id,
+            is_bot: true,
+            is_main: true,
+            message: content,
+            rating: null,
+            ...(generationRequestId || modelVersion
+              ? { metadata: botMetadata(generationRequestId, modelVersion) }
+              : {}),
+          });
+          replySaved = true;
+        } catch (err) {
+          this.onLog('warn', `Could not save the bot reply to chat ${chat.id}: ${err.message}`);
+        }
+      }
+      if (replySaved) messageCount += 1;
+
+      return {
+        content,
+        thinking,
+        finishReason: normalizeFinishReason(finishReason),
+        chatId: chat.id,
+        characterName,
+        personaName,
+        generationRequestId,
+        modelVersion,
+        generation: {
+          temperature: numberOrNull(generation.temperature),
+          maxNewTokens: numberOrNull(generation.max_new_token),
           contextLength,
+          profile: {
+            temperature: numberOrNull(baseGeneration.temperature),
+            maxNewTokens: numberOrNull(baseGeneration.max_new_token),
+            contextLength,
+          },
+          sources,
+          requestOverrides: {
+            temperature: overrides?.temperature ?? null,
+            maxNewTokens: overrides?.maxNewTokens ?? null,
+          },
+          liveProfileConfig: Boolean(liveGeneration),
         },
-        sources,
-        requestOverrides: {
-          temperature: overrides?.temperature ?? null,
-          maxNewTokens: overrides?.maxNewTokens ?? null,
-        },
-        liveProfileConfig: Boolean(liveGeneration),
-      },
-    };
+      };
+    } finally {
+      // A new chat already exists, so switch the page to it even if generation was
+      // cancelled or failed before the reply could be saved.
+      if (typeof this.onReplySaved === 'function') {
+        try {
+          await this.onReplySaved({
+            chatId: String(chat.id),
+            characterId: chat.character_id ?? target.characterId,
+            characterName,
+            personaId,
+            messageCount,
+          });
+        } catch (err) {
+          this.onLog('warn', `Could not switch the JanitorAI page to chat ${chat.id}: ${err.message}`);
+        }
+      }
+    }
   }
 }
 
