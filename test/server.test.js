@@ -501,7 +501,35 @@ test('allows generation settings and helpers from another device when LAN access
     });
     assert.equal(res.status, 200);
 
+    res = await fetch(`${base}/jani/app-settings`, {
+      headers: { origin: lanOrigin },
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).settings, {
+      sendNewChat: false,
+      sendWholePrompt: false,
+      redirectToNewChat: true,
+    });
+
+    res = await fetch(`${base}/jani/app-settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin },
+      body: JSON.stringify({ sendWholePrompt: true, redirectToNewChat: false }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).settings, {
+      sendNewChat: false,
+      sendWholePrompt: true,
+      redirectToNewChat: false,
+    });
+
     settings = { ...settings, apiKey: 'secret-token' };
+    res = await fetch(`${base}/jani/app-settings`, {
+      headers: { origin: lanOrigin },
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'invalid_api_key');
+
     res = await fetch(`${base}/jani/regenerate`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', origin: lanOrigin },
@@ -569,6 +597,169 @@ test('allows generation settings and helpers from another device when LAN access
     });
     assert.equal(res.status, 403);
     assert.equal((await res.json()).error.code, 'LOCAL_ONLY');
+
+    res = await fetch(`${base}/jani/app-settings`, {
+      headers: { origin: lanOrigin, authorization: 'Bearer secret-token' },
+    });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error.code, 'LOCAL_ONLY');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('updates non-connection app settings from SillyTavern and rejects protected settings', async () => {
+  let settings = {
+    apiKey: 'secret-token',
+    port: 7777,
+    allowLan: true,
+    syncGenerationSettings: false,
+    sendNewChat: true,
+    sendWholePrompt: false,
+    redirectToNewChat: true,
+    janitorConfig: {},
+  };
+  const patches = [];
+  const logs = [];
+  const consoleEntries = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'ok', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    updateSettings: (patch) => {
+      patches.push(patch);
+      settings = { ...settings, ...patch };
+      return settings;
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (body) => fetch(`${base}/jani/app-settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    let res = await fetch(`${base}/jani/app-settings`);
+    assert.equal(res.status, 200);
+    let payload = await res.json();
+    assert.deepEqual(payload, {
+      ok: true,
+      settings: {
+        sendNewChat: true,
+        sendWholePrompt: false,
+        redirectToNewChat: true,
+      },
+    });
+    assert.deepEqual(Object.keys(payload.settings).sort(), [
+      'redirectToNewChat',
+      'sendNewChat',
+      'sendWholePrompt',
+    ]);
+
+    res = await post({
+      sendNewChat: false,
+      sendWholePrompt: true,
+      redirectToNewChat: false,
+    });
+    assert.equal(res.status, 200);
+    payload = await res.json();
+    assert.deepEqual(payload.settings, {
+      sendNewChat: false,
+      sendWholePrompt: true,
+      redirectToNewChat: false,
+    });
+    assert.deepEqual(patches, [{
+      sendNewChat: false,
+      sendWholePrompt: true,
+      redirectToNewChat: false,
+    }]);
+    assert.equal(settings.apiKey, 'secret-token');
+    assert.equal(settings.port, 7777);
+    assert.equal(settings.allowLan, true);
+    assert.equal(settings.syncGenerationSettings, false);
+    const entry = consoleEntries.find((item) => item.kind === 'settings');
+    assert.equal(entry.title, 'App settings updated from SillyTavern');
+    assert.deepEqual(entry.details, [
+      { label: 'New chat per prompt', value: 'Off' },
+      { label: 'Whole SillyTavern prompt', value: 'On' },
+      { label: 'Switch window to new chat', value: 'Off' },
+    ]);
+    assert.ok(logs.some((line) => line.level === 'info' && /App settings updated from SillyTavern/.test(line.message)));
+
+    res = await post({ sendWholePrompt: false });
+    assert.equal(res.status, 200);
+    payload = await res.json();
+    assert.deepEqual(payload.settings, {
+      sendNewChat: false,
+      sendWholePrompt: false,
+      redirectToNewChat: false,
+    });
+    assert.equal(patches.length, 2);
+
+    for (const protectedPatch of [
+      { port: 8080 },
+      { apiKey: 'changed' },
+      { allowLan: false },
+      { syncGenerationSettings: true },
+      { sendNewChat: true, port: 8080 },
+    ]) {
+      res = await post(protectedPatch);
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error.code, 'PROTECTED_SETTING');
+    }
+    assert.equal(patches.length, 2);
+    assert.equal(settings.apiKey, 'secret-token');
+    assert.equal(settings.port, 7777);
+    assert.equal(settings.allowLan, true);
+    assert.equal(settings.sendNewChat, false);
+
+    for (const invalidBody of [{}, { unknown: true }, { sendNewChat: 'yes' }]) {
+      res = await post(invalidBody);
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error.code, 'INVALID_SETTINGS');
+    }
+    res = await fetch(`${base}/jani/app-settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '[]',
+    });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_SETTINGS');
+    assert.equal(patches.length, 2);
+
+    res = await fetch(`${base}/jani/app-settings`, { method: 'PUT' });
+    assert.equal(res.status, 405);
+    assert.equal((await res.json()).error.code, 'method_not_allowed');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('reports app settings as read-only when no settings updater is configured', async () => {
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'ok', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', sendNewChat: true, sendWholePrompt: false, redirectToNewChat: true }),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    let res = await fetch(`${base}/jani/app-settings`);
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).settings, {
+      sendNewChat: true,
+      sendWholePrompt: false,
+      redirectToNewChat: true,
+    });
+
+    res = await fetch(`${base}/jani/app-settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sendNewChat: false }),
+    });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'SETTINGS_UNAVAILABLE');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

@@ -99,6 +99,16 @@ The companion extension, [JaniTavern Extra](https://github.com/MTOriginal/JaniTa
 
 If the account update fails, the endpoint returns HTTP 502 with code `JANITOR_SYNC_FAILED`. Normal chat requests through JaniTavern still carry the saved values directly; page helpers keep using the account values until a sync succeeds. Use **Sync now** in the extension to retry.
 
+### Settings from JaniTavern Extra
+
+The companion extension's **JaniTavern settings** group reads and updates the running app's **Chat behavior** settings through `GET` and `POST /jani/app-settings`:
+
+- **Start a new JanitorAI chat for every prompt** (`sendNewChat`)
+- **Send SillyTavern Whole Prompt** (`sendWholePrompt`)
+- **Switch the JanitorAI window to each new chat** (`redirectToNewChat`)
+
+Changes are validated, saved to `settings.json` immediately, logged in the Console, and broadcast to JaniTavern's Settings dialog and status summary. Connection settings (`port`, `apiKey`, `allowLan`) and the request temperature/max-token override toggle (`syncGenerationSettings`) stay in JaniTavern's own Settings and are rejected by the endpoint with HTTP 400 and code `PROTECTED_SETTING`. The endpoint uses the same access checks as the other `/jani/*` endpoints: requests from another device need LAN mode on (HTTP 403 `LOCAL_ONLY` otherwise) and the API key when set (HTTP 401 `invalid_api_key`).
+
 ### JTavern menu and prompt helpers
 
 JaniTavern Extra adds a single **JTavern** button next to SillyTavern's message box. It opens a compact vertical menu with **Enhance**, **Write**, and **Swipe** actions:
@@ -122,7 +132,7 @@ Each menu entry can be hidden under **Extensions -> JaniTavern Extra**. The help
 - **Generation**: shows JanitorAI's account temperature and max response tokens, the real account context limit, and whether SillyTavern sync is on.
 - **Endpoint**: shows the Base URL for SillyTavern, LAN addresses when enabled, and a summary of the saved Settings.
 - **Settings**: the **Settings** button in the header opens a dialog with two groups:
-  - **Chat behavior**: **Start a new JanitorAI chat for every prompt** (on by default), **Send SillyTavern Whole Prompt** (off by default; sends every message SillyTavern puts in its request as one prompt instead of only the newest user message, in both new-chat and open-chat modes), and **Switch the JanitorAI window to each new chat** (on by default). The switch option is disabled while new-chat mode is off; its saved value is kept for when new-chat mode is turned back on.
+  - **Chat behavior**: **Start a new JanitorAI chat for every prompt** (on by default), **Send SillyTavern Whole Prompt** (off by default; sends every message SillyTavern puts in its request as one prompt instead of only the newest user message, in both new-chat and open-chat modes), and **Switch the JanitorAI window to each new chat** (on by default). The switch option is disabled while new-chat mode is off; its saved value is kept for when new-chat mode is turned back on. These three settings can also be read and changed from the **JaniTavern settings** group in JaniTavern Extra.
   - **Connection**: change the port (1024–65535), set an optional API key, allow LAN connections, and toggle request-based temperature/max-token overrides. Changes apply after **Save settings** and briefly restart the server when the port or LAN binding changes.
 - **Console**: in-memory session log of prompts, replies, helper requests/results, settings sync attempts and errors, and effective temperature, max tokens, and context limit for each reply or helper result, including where each value came from. Each request shows whether it used a new chat or the open JanitorAI chat, whether it sent a prompt or performed an explicitly armed swipe in the open chat, and whether it sent the latest message or the whole SillyTavern prompt. Entries are capped at 80 and redacted before storage: bearer/basic credentials, JWT-shaped tokens, API-key-shaped strings, and named secrets such as `authorization`, `cookie`, `apiKey`, `openAIKey`, and `reverseProxyKey` are replaced with `[redacted]`. **Copy all** copies a readable transcript; **Clear** empties the list.
 - **Activity**: a short live event log.
@@ -131,7 +141,7 @@ Each menu entry can be hidden under **Extensions -> JaniTavern Extra**. The help
 
 Open **Settings** and tick **Allow connections from other devices on my local network**, then save. The server restarts on `0.0.0.0` and the control panel lists the Base URLs to use from other devices, for example `http://192.168.1.3:7777/v1`. If a device cannot connect, allow JaniTavern through Windows Firewall for private networks.
 
-LAN mode covers chat completions, **JaniTavern Extra** menu actions (including Swipe), and generation settings sync. SillyTavern on the other device reads the Base URL from **Chat Completion -> Custom** and uses it for the extension too. If JaniTavern has an API key set, enter the same key in SillyTavern's custom API key field and in **Extensions -> JaniTavern Extra -> JaniTavern API key**; without it the extension endpoints return HTTP 401. Without an API key, LAN mode accepts extension requests from any device that can reach JaniTavern on the network.
+LAN mode covers chat completions, **JaniTavern Extra** menu actions (including Swipe), app settings sync, and generation settings sync. SillyTavern on the other device reads the Base URL from **Chat Completion -> Custom** and uses it for the extension too. If JaniTavern has an API key set, enter the same key in SillyTavern's custom API key field and in **Extensions -> JaniTavern Extra -> JaniTavern API key**; without it the extension endpoints return HTTP 401. Without an API key, LAN mode accepts extension requests from any device that can reach JaniTavern on the network.
 
 Enabling LAN mode exposes the endpoint to everyone on your network. Set an API key in JaniTavern and use the same key in SillyTavern before enabling it on a network you do not fully trust, and turn it off when you are done.
 
@@ -159,9 +169,9 @@ Outputs are written to `dist/`:
 
 | Command | Output |
 | --- | --- |
-| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.104.exe` |
-| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.104.exe` |
-| `npm run dist:zip` | `dist/JaniTavern-0.1.104-win-x64.zip` |
+| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.105.exe` |
+| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.105.exe` |
+| `npm run dist:zip` | `dist/JaniTavern-0.1.105-win-x64.zip` |
 
 The version in file names follows `package.json`. The app icon is `src/ui/icon.ico` (Windows/builder/installer) and `src/ui/icon.png` (window and UI favicon).
 

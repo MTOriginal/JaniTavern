@@ -7,6 +7,8 @@ import { BridgeError } from '../bridge.js';
 const MODEL_ID = 'janitorai';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const REGENERATE_ARM_TTL_MS = 60_000;
+const APP_SETTING_KEYS = ['sendNewChat', 'sendWholePrompt', 'redirectToNewChat'];
+const CONNECTION_SETTING_KEYS = ['apiKey', 'port', 'allowLan', 'syncGenerationSettings'];
 
 function sendJson(res, status, payload) {
   if (res.writableEnded || res.destroyed) return;
@@ -259,6 +261,26 @@ function pickEffective(raw) {
   };
 }
 
+function appSettingsPayload(settings) {
+  return {
+    ok: true,
+    settings: {
+      sendNewChat: settings.sendNewChat !== false,
+      sendWholePrompt: settings.sendWholePrompt === true,
+      redirectToNewChat: settings.redirectToNewChat !== false,
+    },
+  };
+}
+
+function describeAppSettings(settings) {
+  const values = appSettingsPayload(settings).settings;
+  return [
+    `new chat ${values.sendNewChat ? 'on' : 'off'}`,
+    `whole prompt ${values.sendWholePrompt ? 'on' : 'off'}`,
+    `switch window ${values.redirectToNewChat ? 'on' : 'off'}`,
+  ].join(', ');
+}
+
 function generationSettingsPayload(settings, { effective = null } = {}) {
   const generation = settings.janitorConfig?.generation_settings ?? {};
   const localTemperature = typeof generation.temperature === 'number' ? generation.temperature : null;
@@ -324,6 +346,74 @@ export function createOpenAiServer({
     try {
       if (req.method === 'GET' && url.pathname === '/health') {
         sendJson(res, 200, { ok: true, model: MODEL_ID, queued: queue.pending });
+        return;
+      }
+
+      if (url.pathname === '/jani/app-settings') {
+        const current = getSettings();
+        const denied = checkExtensionAccess(req, current);
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method === 'GET') {
+          sendJson(res, 200, appSettingsPayload(current));
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/app-settings.`, { code: 'method_not_allowed' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendApiError(res, 400, 'Request body must be a JSON object.', { code: 'INVALID_SETTINGS' });
+          return;
+        }
+        const keys = Object.keys(body);
+        const protectedKeys = keys.filter((key) => CONNECTION_SETTING_KEYS.includes(key));
+        if (protectedKeys.length > 0) {
+          sendApiError(
+            res,
+            400,
+            `Connection settings (${protectedKeys.join(', ')}) can only be changed in JaniTavern's own Settings.`,
+            { code: 'PROTECTED_SETTING' },
+          );
+          return;
+        }
+        const unknownKeys = keys.filter((key) => !APP_SETTING_KEYS.includes(key));
+        if (unknownKeys.length > 0) {
+          sendApiError(res, 400, `Unknown app setting: ${unknownKeys.join(', ')}.`, { code: 'INVALID_SETTINGS' });
+          return;
+        }
+        if (keys.length === 0) {
+          sendApiError(res, 400, 'Provide at least one app setting to update.', { code: 'INVALID_SETTINGS' });
+          return;
+        }
+        const patch = {};
+        for (const key of keys) {
+          if (typeof body[key] !== 'boolean') {
+            sendApiError(res, 400, `\`${key}\` must be true or false.`, { code: 'INVALID_SETTINGS' });
+            return;
+          }
+          patch[key] = body[key];
+        }
+        if (typeof updateSettings !== 'function') {
+          sendApiError(res, 503, 'Settings updates are not available.', { code: 'SETTINGS_UNAVAILABLE' });
+          return;
+        }
+        const next = updateSettings(patch);
+        onLog('info', `App settings updated from SillyTavern: ${describeAppSettings(next)}.`);
+        onConsole({
+          kind: 'settings',
+          tone: 'ok',
+          title: 'App settings updated from SillyTavern',
+          details: [
+            { label: 'New chat per prompt', value: next.sendNewChat !== false ? 'On' : 'Off' },
+            { label: 'Whole SillyTavern prompt', value: next.sendWholePrompt === true ? 'On' : 'Off' },
+            { label: 'Switch window to new chat', value: next.redirectToNewChat !== false ? 'On' : 'Off' },
+          ],
+        });
+        sendJson(res, 200, appSettingsPayload(next));
         return;
       }
 
@@ -472,7 +562,7 @@ export function createOpenAiServer({
           return;
         }
         if (current.sendNewChat !== false) {
-          sendApiError(res, 409, 'Turn off "Start a new JanitorAI chat for every prompt" in JaniTavern Settings to swipe the open JanitorAI chat.', {
+          sendApiError(res, 409, 'Turn off "Start a new JanitorAI chat for every prompt" in JaniTavern Settings or JaniTavern Extra\'s JaniTavern settings to swipe the open JanitorAI chat.', {
             code: 'OPEN_CHAT_DISABLED',
           });
           return;
