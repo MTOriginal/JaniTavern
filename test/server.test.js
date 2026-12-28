@@ -1894,6 +1894,158 @@ test('edits the latest open-chat message through /jani/edit', async () => {
   }
 });
 
+test('moves between open-chat swipes through /jani/swipe', async () => {
+  const navCalls = [];
+  const consoleEntries = [];
+  const logs = [];
+  let settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
+  let failNext = false;
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runPageSwipeNav: async (args) => {
+      navCalls.push(args);
+      if (failNext) throw new BridgeError('JanitorAI is busy in the open chat.', { code: 'BUSY', status: 409 });
+      if (args.direction === 'previous') {
+        return { direction: 'previous', previousIndex: 1, index: 0, total: 2, chatId: 'chat-9', durationMs: 42 };
+      }
+      return { direction: 'next', previousIndex: 0, index: 1, total: 2, chatId: 'chat-9', durationMs: 33 };
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const swipeNav = (body) => fetch(`${base}/jani/swipe`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    let res = await swipeNav({ direction: 'previous' });
+    assert.equal(res.status, 200);
+    let payload = await res.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.direction, 'previous');
+    assert.equal(payload.previousIndex, 1);
+    assert.equal(payload.index, 0);
+    assert.equal(payload.total, 2);
+    assert.equal(payload.chatId, 'chat-9');
+    assert.equal(navCalls.length, 1);
+    assert.equal(navCalls[0].direction, 'previous');
+    assert.ok(navCalls[0].signal);
+    assert.ok(logs.some((entry) => /Moved the open JanitorAI chat to the previous reply alternative \(1 \/ 2\) from SillyTavern \(chat chat-9\)/.test(entry.message)));
+    let entry = consoleEntries.find((item) => item.kind === 'swipe-nav');
+    assert.equal(entry.title, 'JanitorAI moved to the previous reply alternative');
+    assert.ok(entry.details.some((detail) => detail.label === 'Position' && detail.value === '1 / 2'));
+
+    res = await swipeNav({ direction: 'next' });
+    assert.equal(res.status, 200);
+    payload = await res.json();
+    assert.equal(payload.direction, 'next');
+    assert.equal(payload.previousIndex, 0);
+    assert.equal(payload.index, 1);
+    assert.equal(payload.total, 2);
+    assert.equal(navCalls.length, 2);
+    assert.equal(consoleEntries.filter((item) => item.kind === 'swipe-nav').length, 2);
+
+    for (const bad of [{}, { direction: 'left' }, { direction: 'right' }, { direction: 1 }]) {
+      res = await swipeNav(bad);
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error.code, 'INVALID_DIRECTION');
+    }
+    res = await fetch(`${base}/jani/swipe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify([]),
+    });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_SWIPE');
+    res = await fetch(`${base}/jani/swipe`);
+    assert.equal(res.status, 405);
+
+    failNext = true;
+    res = await swipeNav({ direction: 'next' });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).error.code, 'BUSY');
+    assert.ok(logs.some((entry) => entry.level === 'error' && /Swipe navigation failed/.test(entry.message)));
+    entry = consoleEntries.find((item) => item.kind === 'error');
+    assert.equal(entry.title, 'Swipe navigation failed');
+    failNext = false;
+
+    settings = { ...settings, sendNewChat: true };
+    res = await swipeNav({ direction: 'next' });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).error.code, 'OPEN_CHAT_DISABLED');
+    assert.equal(navCalls.length, 3);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('protects /jani/swipe from LAN without the API key and reports missing support', async () => {
+  let settings = { apiKey: 'secret-token', allowLan: true, syncGenerationSettings: false, sendNewChat: false };
+  const navCalls = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runPageSwipeNav: async (args) => {
+      navCalls.push(args);
+      return { direction: args.direction, previousIndex: 0, index: 1, total: 2, chatId: 'chat-lan' };
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const lanOrigin = 'http://192.168.1.50:8000';
+  try {
+    let res = await fetch(`${base}/jani/swipe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin },
+      body: JSON.stringify({ direction: 'next' }),
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'invalid_api_key');
+    assert.equal(navCalls.length, 0);
+
+    res = await fetch(`${base}/jani/swipe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin, authorization: 'Bearer secret-token' },
+      body: JSON.stringify({ direction: 'next' }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).index, 1);
+    assert.equal(navCalls.length, 1);
+
+    settings = { ...settings, allowLan: false };
+    res = await fetch(`${base}/jani/swipe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin, authorization: 'Bearer secret-token' },
+      body: JSON.stringify({ direction: 'previous' }),
+    });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error.code, 'LOCAL_ONLY');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  const withoutNav = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false, sendNewChat: false }),
+  });
+  await listenForTest(withoutNav);
+  try {
+    const res = await fetch(`http://127.0.0.1:${withoutNav.address().port}/jani/swipe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ direction: 'next' }),
+    });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'SWIPE_NAV_UNAVAILABLE');
+  } finally {
+    await new Promise((resolve) => withoutNav.close(resolve));
+  }
+});
+
 test('protects /jani/continue and /jani/edit from LAN without the API key', async () => {
   let settings = { apiKey: 'secret-token', allowLan: true, syncGenerationSettings: false, sendNewChat: false };
   const editCalls = [];

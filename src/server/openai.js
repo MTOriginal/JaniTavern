@@ -367,6 +367,7 @@ export function createOpenAiServer({
   runHelper = null,
   runPageChat = null,
   runPageEdit = null,
+  runPageSwipeNav = null,
   runNewChat = null,
   exportCurrentChat = null,
   getEffectiveSettings = null,
@@ -733,6 +734,43 @@ export function createOpenAiServer({
         return;
       }
 
+      if (url.pathname === '/jani/swipe') {
+        const current = getSettings();
+        const denied = checkExtensionAccess(req, current);
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/swipe.`, { code: 'method_not_allowed' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendApiError(res, 400, 'Request body must be a JSON object.', { code: 'INVALID_SWIPE' });
+          return;
+        }
+        const direction = body.direction === 'previous' || body.direction === 'next' ? body.direction : null;
+        if (!direction) {
+          sendApiError(res, 400, '`direction` must be "previous" or "next".', { code: 'INVALID_DIRECTION' });
+          return;
+        }
+        if (typeof runPageSwipeNav !== 'function') {
+          sendApiError(res, 503, 'Swipe navigation is not available. Restart JaniTavern before changing swipes in the open chat.', {
+            code: 'SWIPE_NAV_UNAVAILABLE',
+          });
+          return;
+        }
+        if (current.sendNewChat !== false) {
+          sendApiError(res, 409, 'Turn off "Start a new JanitorAI chat for every prompt" in JaniTavern Settings or JaniTavern Extra\'s JaniTavern settings to move between swipes in the open JanitorAI chat.', {
+            code: 'OPEN_CHAT_DISABLED',
+          });
+          return;
+        }
+        await handleSwipeNavigation(req, res, { direction, runPageSwipeNav, queue, onLog, onConsole });
+        return;
+      }
+
       if (url.pathname === '/jani/new-chat') {
         const denied = checkExtensionAccess(req, getSettings());
         if (denied) {
@@ -946,6 +984,73 @@ async function handleEdit(req, res, { text, runPageEdit, queue, onLog, onConsole
       title: 'Live Edit failed',
       error: err.message,
       details: [{ label: 'Duration', value: formatDuration(Date.now() - startedAt) }],
+    });
+    const payload = publicErrorPayload(err);
+    sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+  }
+}
+
+async function handleSwipeNavigation(req, res, { direction, runPageSwipeNav, queue, onLog, onConsole }) {
+  const abort = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) abort.abort();
+  });
+  const startedAt = Date.now();
+  const directionLabel = direction === 'previous' ? 'previous' : 'next';
+  const titleDirection = direction === 'previous' ? 'Previous' : 'Next';
+  try {
+    const result = await queue.run(() => runPageSwipeNav({ direction, signal: abort.signal }), abort.signal);
+    if (abort.signal.aborted) return;
+    const previousIndex = Number.isInteger(result?.previousIndex) ? result.previousIndex : null;
+    const index = Number.isInteger(result?.index) ? result.index : null;
+    const total = Number.isInteger(result?.total) ? result.total : null;
+    const chatId = result?.chatId == null ? null : String(result.chatId);
+    const durationMs = result?.durationMs ?? Date.now() - startedAt;
+    const position = index != null && total != null ? `${index + 1} / ${total}` : null;
+    onLog(
+      'info',
+      `Moved the open JanitorAI chat to the ${directionLabel} reply alternative${position ? ` (${position})` : ''} from SillyTavern${chatId ? ` (chat ${chatId})` : ''}.`,
+    );
+    onConsole({
+      kind: 'swipe-nav',
+      tone: 'ok',
+      title: `JanitorAI moved to the ${directionLabel} reply alternative`,
+      details: [
+        { label: 'Direction', value: titleDirection },
+        ...(position ? [{ label: 'Position', value: position }] : []),
+        { label: 'Duration', value: formatDuration(durationMs) },
+        ...(chatId ? [{ label: 'JanitorAI chat', value: chatId }] : []),
+        { label: 'Source', value: 'Swipe arrows in JaniTavern Extra' },
+      ],
+    });
+    sendJson(res, 200, {
+      ok: true,
+      direction,
+      previousIndex,
+      index,
+      total,
+      chatId,
+      durationMs,
+    });
+  } catch (err) {
+    if (abort.signal.aborted || err?.name === 'AbortError') {
+      onLog('info', 'Swipe navigation was cancelled.');
+      onConsole({
+        kind: 'notice',
+        title: 'Swipe navigation cancelled',
+        details: [{ label: 'Duration', value: formatDuration(Date.now() - startedAt) }],
+      });
+      return;
+    }
+    onLog('error', `Swipe navigation failed: ${err.message}`);
+    onConsole({
+      kind: 'error',
+      title: 'Swipe navigation failed',
+      error: err.message,
+      details: [
+        { label: 'Direction', value: titleDirection },
+        { label: 'Duration', value: formatDuration(Date.now() - startedAt) },
+      ],
     });
     const payload = publicErrorPayload(err);
     sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });

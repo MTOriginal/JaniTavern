@@ -1219,6 +1219,97 @@ function pageEditScript(text) {
   })()`;
 }
 
+function pageSwipeNavigationScript(direction) {
+  const targetDirection = direction === 'next' ? 'next' : 'previous';
+  return `(async () => {
+    const direction = ${JSON.stringify(targetDirection)};
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    const findButton = (text) => [...document.querySelectorAll('button')].find((b) => visible(b) && (b.innerText || '').trim() === text);
+    ${findReactStoreScript()}
+    const stores = findStores();
+    const chatStore = stores.chatStore;
+    const generation = chatStore?.generationStore ?? null;
+    const input = chatStore?.inputStore ?? null;
+    const messagesStore = chatStore?.messagesStore ?? null;
+    if (!chatStore || !chatStore.isChatReady || chatStore.chatInfo?.chat?.id == null) {
+      return { ok: false, code: 'NO_CHAT', message: 'The JanitorAI chat is not ready yet. Wait for it to finish loading, then try again.' };
+    }
+    const stopVisible = [...document.querySelectorAll('button')].some(
+      (b) => visible(b) && (String(b.className || '').includes('stopButton') || (b.innerText || '').trim() === 'Stop'),
+    );
+    if (generation?.isGenerationProcessing || generation?.isBusy || input?.showStopButton || messagesStore?.isMessageProcessing || stopVisible || findButton('Keep') || findButton('Stop')) {
+      return { ok: false, code: 'BUSY', message: 'JanitorAI is busy in the open chat. Wait for the current action to finish, then try again.' };
+    }
+    if (chatStore.messageEditorStore?.isOpen) {
+      return { ok: false, code: 'EDITOR_OPEN', message: 'Close the open JanitorAI message editor before changing swipes.' };
+    }
+    const messages = Array.isArray(messagesStore?.messages) ? messagesStore.messages : [];
+    const lastEntry = messages.at(-1);
+    const group = Array.isArray(lastEntry) ? lastEntry : lastEntry ? [lastEntry] : [];
+    if (group.length === 0 || !group.some((message) => message && message.is_bot)) {
+      return { ok: false, code: 'NO_SWIPE', message: 'There is no JanitorAI reply in the latest message to switch swipes.' };
+    }
+    const rawIndex = messagesStore?.lastMessageIndex;
+    const currentIndex = Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex < group.length ? rawIndex : 0;
+    const targetIndex = currentIndex + (direction === 'next' ? 1 : -1);
+    if (targetIndex < 0) {
+      return { ok: false, code: 'NO_PREVIOUS_SWIPE', message: 'JanitorAI is already on the first reply alternative.' };
+    }
+    if (targetIndex >= group.length) {
+      return { ok: false, code: 'NO_NEXT_SWIPE', message: 'JanitorAI is already on the last reply alternative.' };
+    }
+    const wrappers = [...document.querySelectorAll('[class*="messageDisplayWrapper"]')].filter(visible);
+    const lastWrapper = wrappers.at(-1) || null;
+    const wrapperContainers = lastWrapper
+      ? [...lastWrapper.querySelectorAll('[class*="botChoicesContainer"]')].filter(visible)
+      : [];
+    const container = wrapperContainers.at(-1)
+      || [...document.querySelectorAll('[class*="botChoicesContainer"]')].filter(visible).at(-1)
+      || null;
+    const buttons = container
+      ? [...container.querySelectorAll('button[class*="botChoiceButton"]')].filter(visible)
+      : [];
+    const classesOf = (button) => [button, button?.parentElement, button?.parentElement?.parentElement]
+      .map((el) => String(el?.className || ''));
+    const hasToken = (button, token) => {
+      const pattern = token === 'left' ? /(^|[_\\s-])left([_\\s-]|$)/ : /(^|[_\\s-])right([_\\s-]|$)/;
+      return classesOf(button).some((name) => pattern.test(name));
+    };
+    const label = (button) => String((button?.getAttribute('aria-label') || '') + ' ' + (button?.getAttribute('title') || '')).trim();
+    const button = direction === 'previous'
+      ? buttons.find((candidate) => hasToken(candidate, 'left') || (!hasToken(candidate, 'right') && /prev/i.test(label(candidate))))
+        || buttons.find((candidate) => /prev/i.test(label(candidate)))
+        || buttons.find((candidate) => !hasToken(candidate, 'right'))
+      : buttons.find((candidate) => hasToken(candidate, 'right'))
+        || buttons.find((candidate) => /next/i.test(label(candidate)));
+    if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') {
+      return { ok: false, code: 'NO_SWIPE_CONTROLS', message: 'Could not find an enabled ' + direction + ' reply arrow on the open JanitorAI page. Wait for the chat to finish loading, then try again.' };
+    }
+    const chatId = chatStore.chatInfo?.chat?.id;
+    button.click();
+    let index = currentIndex;
+    for (let i = 0; i < 40; i += 1) {
+      await sleep(50);
+      const raw = messagesStore?.lastMessageIndex;
+      index = Number.isInteger(raw) && raw >= 0 ? raw : currentIndex;
+      if (index === targetIndex) break;
+    }
+    if (index !== targetIndex) {
+      return { ok: false, code: 'SWIPE_NAVIGATION_FAILED', message: 'JanitorAI did not switch to the ' + direction + ' reply alternative. Check the JanitorAI window and try again.' };
+    }
+    return {
+      ok: true,
+      action: 'navigate-swipe',
+      direction,
+      previousIndex: currentIndex,
+      index,
+      total: group.length,
+      chatId: chatId == null ? null : String(chatId),
+    };
+  })()`;
+}
+
 function pageChatGeneration(status) {
   if (!status?.generation) return null;
   return {
@@ -1532,6 +1623,64 @@ async function runPageEdit({ text, signal } = {}) {
     changed: result.changed === true,
     chatId: result.chatId ?? null,
     messageId: result.messageId ?? null,
+    durationMs: Date.now() - startedAt,
+  };
+}
+
+async function runPageSwipeNav({ direction, signal } = {}) {
+  const normalized = direction === 'next' || direction === 'previous' ? direction : null;
+  if (!normalized) {
+    throw new BridgeError('Choose "previous" or "next" to change swipes in the open chat.', {
+      code: 'INVALID_DIRECTION',
+      status: 400,
+    });
+  }
+  if (signal?.aborted) {
+    const aborted = new Error('Aborted');
+    aborted.name = 'AbortError';
+    throw aborted;
+  }
+  await waitForPendingChatNavigation();
+  if (signal?.aborted) {
+    const aborted = new Error('Aborted');
+    aborted.name = 'AbortError';
+    throw aborted;
+  }
+  const contents = findHelperContents();
+  if (!contents) {
+    throw new BridgeError(
+      'Open a character chat in the JanitorAI window before changing swipes in the open chat.',
+      { code: 'NO_JANI_PAGE', status: 409 },
+    );
+  }
+  const startedAt = Date.now();
+  const result = await contents
+    .executeJavaScript(pageSwipeNavigationScript(normalized), false)
+    .catch((err) => ({ ok: false, code: 'PAGE_SCRIPT_ERROR', message: `Could not control the JanitorAI page: ${err.message}` }));
+  if (!result?.ok) {
+    const clientCodes = [
+      'BUSY',
+      'EDITOR_OPEN',
+      'NO_SWIPE',
+      'NO_PREVIOUS_SWIPE',
+      'NO_NEXT_SWIPE',
+      'NO_SWIPE_CONTROLS',
+      'SWIPE_NAVIGATION_FAILED',
+    ];
+    throw new BridgeError(
+      result?.message || `Could not switch to the ${normalized} reply alternative in the open JanitorAI chat.`,
+      {
+        code: result?.code ?? 'PAGE_SWIPE_NAVIGATION_FAILED',
+        status: clientCodes.includes(result?.code) ? 409 : 502,
+      },
+    );
+  }
+  return {
+    direction: normalized,
+    previousIndex: Number.isInteger(result.previousIndex) ? result.previousIndex : null,
+    index: Number.isInteger(result.index) ? result.index : null,
+    total: Number.isInteger(result.total) ? result.total : null,
+    chatId: result.chatId == null ? null : String(result.chatId),
     durationMs: Date.now() - startedAt,
   };
 }
@@ -1987,6 +2136,7 @@ async function startServer() {
     runHelper: runPageHelper,
     runPageChat,
     runPageEdit,
+    runPageSwipeNav,
     runNewChat: createNewJanitorChat,
     exportCurrentChat: exportCurrentJanitorChat,
     getEffectiveSettings: () => ({ ...effectiveAccount }),
