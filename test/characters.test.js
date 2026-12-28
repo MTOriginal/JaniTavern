@@ -16,6 +16,7 @@ test('JanitorClient character endpoints use the right HAMPTER paths and auth', a
   await client.listOwnedCharacters({ page: 2 });
   await client.getFavoriteCharacters();
   await client.getChatCharacters();
+  await client.getChatCharacters({ page: 2, pageSize: 30 });
   await client.getCharacter('char/with space');
 
   assert.deepEqual(
@@ -24,6 +25,7 @@ test('JanitorClient character endpoints use the right HAMPTER paths and auth', a
       'GET https://janitorai.com/hampter/characters/v2/mine?page=2',
       'GET https://janitorai.com/hampter/favorites/myfavorites',
       'GET https://janitorai.com/hampter/chats/character-chats/mine',
+      'GET https://janitorai.com/hampter/chats/character-chats/mine?page=2&pageSize=30',
       'GET https://janitorai.com/hampter/characters/char%2Fwith%20space',
     ],
   );
@@ -150,7 +152,7 @@ test('scanCharacters gathers owned, favorite, and chat characters with per-chara
       personality: '<p>Kind</p>',
       scenario: 'S',
       first_messages: ['Hello there', 'Alt hi'],
-      first_message: null,
+      first_message: 'Legacy first message',
       example_dialogs: '<p>Ex</p>',
     },
     b: {
@@ -265,6 +267,110 @@ test('scanCharacters gathers owned, favorite, and chat characters with per-chara
   assert.equal(done.read, 4);
   assert.equal(done.failed, 3);
   assert.equal(done.message, 'Scan complete.');
+});
+
+test('scanCharacters reads favorite id lists and pages through chat characters', async () => {
+  const calls = [];
+  const details = {
+    f1: {
+      id: 'f1',
+      name: 'Fav One',
+      avatar: 'f1.webp',
+      description: '<p>Fav bio</p>',
+      personality: '<p>Fav persona</p>',
+      is_public: true,
+      first_messages: ['Hello', 'Alt hi'],
+      first_message: 'Legacy hello',
+    },
+    f2: {
+      id: 'f2',
+      name: 'Fav Two',
+      avatar: 'f2.webp',
+      description: '',
+      personality: '',
+      is_public: false,
+      first_messages: ['Hi'],
+    },
+    c1: { id: 'c1', name: 'Chat One', avatar: 'c1.webp', description: 'Chat bio', is_public: true },
+    c2: { id: 'c2', name: 'Chat Two', avatar: 'c2.webp', description: 'Chat bio' },
+    c3: { id: 'c3', name: 'Chat Three', avatar: 'c3.webp', description: 'Chat bio' },
+  };
+  const client = {
+    async listOwnedCharacters() {
+      return { data: [], size: 30, total: 0 };
+    },
+    async getFavoriteCharacters() {
+      calls.push(['favorites']);
+      return { favorite_character_ids: ['f1', 'f2', 'f1', 'gone'] };
+    },
+    async getChatCharacters({ page, pageSize } = {}) {
+      calls.push(['chats', page, pageSize]);
+      if (page === 1) {
+        return {
+          characters: [
+            { character_id: 'c1', name: 'Chat One', avatar: 'c1.webp', is_public: true },
+            { character_id: 'c2', name: 'Chat Two', avatar: 'c2.webp' },
+          ],
+          page: 1,
+          hasMore: true,
+          totalCharacters: 3,
+          totalChats: 5,
+        };
+      }
+      return {
+        characters: [{ character_id: 'c3', name: 'Chat Three', avatar: 'c3.webp' }],
+        page: 2,
+        hasMore: false,
+        totalCharacters: 3,
+        totalChats: 5,
+      };
+    },
+    async getCharacter(id) {
+      calls.push(['detail', id]);
+      if (id === 'gone') throw new JanitorError('JanitorAI returned 404', { status: 404, code: 'HTTP_404' });
+      return details[id];
+    },
+  };
+
+  const result = await scanCharacters(client);
+
+  assert.equal(result.found, 6);
+  assert.equal(result.read, 5);
+  assert.equal(result.failed, 1);
+  assert.deepEqual(result.sources, {
+    owned: { label: 'Your characters', found: 0, error: null },
+    favorites: { label: 'Favorites', found: 3, error: null },
+    chats: { label: 'Chat characters', found: 3, error: null },
+  });
+  assert.deepEqual(result.characters.map((item) => item.id), ['f1', 'f2', 'c1', 'c2', 'c3']);
+  assert.deepEqual(result.failures, [
+    {
+      id: 'gone',
+      name: 'Character gone',
+      sources: ['favorites'],
+      reason: 'JanitorAI returned 404',
+    },
+  ]);
+  const fav = result.characters[0];
+  assert.equal(fav.owned, false);
+  assert.deepEqual(fav.sources, ['favorites']);
+  assert.equal(fav.description, 'Fav bio');
+  assert.equal(fav.personality, 'Fav persona');
+  assert.equal(fav.firstMessage, 'Hello');
+  assert.deepEqual(fav.alternateGreetings, ['Alt hi']);
+  assert.deepEqual(result.characters[2].sources, ['chats']);
+  assert.equal(result.characters[2].owned, false);
+  assert.deepEqual(
+    calls.filter(([type]) => type === 'chats'),
+    [
+      ['chats', 1, 30],
+      ['chats', 2, 30],
+    ],
+  );
+  assert.deepEqual(
+    calls.filter(([type]) => type === 'detail').map(([, id]) => id),
+    ['f1', 'f2', 'gone', 'c1', 'c2', 'c3'],
+  );
 });
 
 test('scanCharacters stops paging on duplicate pages and respects maxPages', async () => {

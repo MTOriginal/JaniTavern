@@ -1085,14 +1085,16 @@ async function handleSwipeNavigation(req, res, { direction, runPageSwipeNav, que
     const chatId = result?.chatId == null ? null : String(result.chatId);
     const durationMs = result?.durationMs ?? Date.now() - startedAt;
     const position = index != null && total != null ? `${index + 1} / ${total}` : null;
+    const kind = result?.kind === 'greeting' ? 'greeting' : 'reply';
+    const alternativeLabel = kind === 'greeting' ? 'greeting alternative' : 'reply alternative';
     onLog(
       'info',
-      `Moved the open JanitorAI chat to the ${directionLabel} reply alternative${position ? ` (${position})` : ''} from SillyTavern${chatId ? ` (chat ${chatId})` : ''}.`,
+      `Moved the open JanitorAI chat to the ${directionLabel} ${alternativeLabel}${position ? ` (${position})` : ''} from SillyTavern${chatId ? ` (chat ${chatId})` : ''}.`,
     );
     onConsole({
       kind: 'swipe-nav',
       tone: 'ok',
-      title: `JanitorAI moved to the ${directionLabel} reply alternative`,
+      title: `JanitorAI moved to the ${directionLabel} ${alternativeLabel}`,
       details: [
         { label: 'Direction', value: titleDirection },
         ...(position ? [{ label: 'Position', value: position }] : []),
@@ -1104,6 +1106,7 @@ async function handleSwipeNavigation(req, res, { direction, runPageSwipeNav, que
     sendJson(res, 200, {
       ok: true,
       direction,
+      kind,
       previousIndex,
       index,
       total,

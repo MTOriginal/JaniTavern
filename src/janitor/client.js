@@ -142,8 +142,13 @@ export class JanitorClient {
     return this.request('GET', '/favorites/myfavorites');
   }
 
-  async getChatCharacters() {
-    return this.request('GET', '/chats/character-chats/mine');
+  async getChatCharacters({ page, pageSize } = {}) {
+    const query = {};
+    if (page != null) query.page = page;
+    if (pageSize != null) query.pageSize = pageSize;
+    return this.request('GET', '/chats/character-chats/mine', {
+      query: Object.keys(query).length ? query : undefined,
+    });
   }
 
   async getCharacter(characterId) {

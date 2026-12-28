@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 const MAX_LIST_PAGES = 50;
+const CHAT_PAGE_SIZE = 30;
 const BOT_AVATAR_CDN = 'https://ella.janitorai.com/bot-avatars';
 const JOB_TTL_MS = 15 * 60_000;
 
@@ -121,6 +122,33 @@ function asList(value) {
   return [];
 }
 
+function asEntry(value) {
+  if (typeof value === 'string') {
+    const id = value.trim();
+    return id ? { id } : null;
+  }
+  return value && typeof value === 'object' ? value : null;
+}
+
+function favoriteEntries(payload) {
+  if (Array.isArray(payload)) return payload.map(asEntry).filter(Boolean);
+  if (!payload || typeof payload !== 'object') return [];
+  if (Array.isArray(payload.favorite_character_ids)) {
+    return payload.favorite_character_ids.map(asEntry).filter(Boolean);
+  }
+  if (Array.isArray(payload.favorites)) {
+    return payload.favorites.map(asEntry).filter(Boolean);
+  }
+  return asList(payload).map(asEntry).filter(Boolean);
+}
+
+function chatEntries(payload) {
+  if (Array.isArray(payload)) return payload.map(asEntry).filter(Boolean);
+  if (Array.isArray(payload?.characters)) return payload.characters.map(asEntry).filter(Boolean);
+  if (Array.isArray(payload?.data?.characters)) return payload.data.characters.map(asEntry).filter(Boolean);
+  return asList(payload).map(asEntry).filter(Boolean);
+}
+
 function extractSummary(raw) {
   const outer = raw && typeof raw === 'object' ? raw : {};
   const inner = outer.character && typeof outer.character === 'object' ? outer.character : outer;
@@ -171,16 +199,12 @@ function extractDetail(raw) {
         ? outer.data
         : outer;
   const firstMessages = Array.isArray(node.first_messages)
-    ? node.first_messages.filter((item) => typeof item === 'string' && item.trim())
+    ? node.first_messages.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim())
     : [];
-  const firstMessage = firstText(node.first_message, firstMessages[0]);
-  const alternateGreetings = [];
-  for (const message of firstMessages) {
-    const cleaned = message.trim();
-    if (cleaned && cleaned !== firstMessage.trim() && !alternateGreetings.includes(cleaned)) {
-      alternateGreetings.push(cleaned);
-    }
-  }
+  const legacyFirstMessage = firstText(node.first_message);
+  const greetings = firstMessages.length ? firstMessages : legacyFirstMessage ? [legacyFirstMessage] : [];
+  const firstMessage = greetings[0] || legacyFirstMessage;
+  const alternateGreetings = greetings.slice(1);
   const isPublicValue = node.is_public;
   const isNsfwValue = node.is_nsfw;
   const isDeletedValue = node.is_deleted;
@@ -314,7 +338,7 @@ export async function scanCharacters(client, { onProgress = () => {}, maxPages =
   reportDiscovery('favorites', 'Reading favorites...');
   try {
     const payload = await client.getFavoriteCharacters();
-    addEntries(asList(payload), 'favorites');
+    addEntries(favoriteEntries(payload), 'favorites');
   } catch (err) {
     noteAuth(err);
     sourceErrors.favorites = cleanError(err);
@@ -322,13 +346,24 @@ export async function scanCharacters(client, { onProgress = () => {}, maxPages =
 
   reportDiscovery('chats', 'Reading characters from your chats...');
   try {
-    const payload = await client.getChatCharacters();
-    const items = Array.isArray(payload)
-      ? payload
-      : Array.isArray(payload?.characters)
-        ? payload.characters
-        : asList(payload);
-    addEntries(items, 'chats');
+    for (let page = 1; page <= maxPages; page += 1) {
+      const payload = await client.getChatCharacters({ page, pageSize: CHAT_PAGE_SIZE });
+      const items = chatEntries(payload);
+      if (items.length === 0) break;
+      const before = sourceIds.chats.size;
+      addEntries(items, 'chats');
+      reportDiscovery('chats', `Reading characters from your chats (page ${page})...`);
+      const total = Number(payload?.totalCharacters);
+      if (Number.isFinite(total) && total > 0 && sourceIds.chats.size >= total) break;
+      const hasMore = typeof payload?.hasMore === 'boolean' ? payload.hasMore : null;
+      if (hasMore === false) break;
+      if (hasMore == null) {
+        const reportedSize = Number(payload?.pageSize);
+        const effectiveSize = Number.isFinite(reportedSize) && reportedSize > 0 ? reportedSize : CHAT_PAGE_SIZE;
+        if (items.length < effectiveSize) break;
+      }
+      if (page > 1 && sourceIds.chats.size === before) break;
+    }
   } catch (err) {
     noteAuth(err);
     sourceErrors.chats = cleanError(err);

@@ -1984,6 +1984,45 @@ test('moves between open-chat swipes through /jani/swipe', async () => {
   }
 });
 
+test('labels initial-greeting swipe navigation as a greeting alternative', async () => {
+  const consoleEntries = [];
+  const logs = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false, sendNewChat: false }),
+    runPageSwipeNav: async (args) => ({
+      direction: args.direction,
+      kind: 'greeting',
+      previousIndex: 0,
+      index: 1,
+      total: 3,
+      chatId: 'chat-greeting',
+      durationMs: 21,
+    }),
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const res = await fetch(`${base}/jani/swipe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ direction: 'next' }),
+    });
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.equal(payload.kind, 'greeting');
+    assert.equal(payload.index, 1);
+    assert.equal(payload.total, 3);
+    assert.ok(logs.some((entry) => /Moved the open JanitorAI chat to the next greeting alternative \(2 \/ 3\) from SillyTavern \(chat chat-greeting\)/.test(entry.message)));
+    const entry = consoleEntries.find((item) => item.kind === 'swipe-nav');
+    assert.equal(entry.title, 'JanitorAI moved to the next greeting alternative');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('protects /jani/swipe from LAN without the API key and reports missing support', async () => {
   let settings = { apiKey: 'secret-token', allowLan: true, syncGenerationSettings: false, sendNewChat: false };
   const navCalls = [];
