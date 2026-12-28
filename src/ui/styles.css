@@ -504,6 +504,11 @@ summary:focus-visible {
   color: var(--ok);
 }
 
+.console-entry[data-tone='warn'] .console-tag {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
 .console-entry[data-kind='error'] .console-tag,
 .console-entry[data-kind='error'] .console-title {
   color: var(--bad);

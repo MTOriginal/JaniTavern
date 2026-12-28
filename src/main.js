@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SettingsStore, sanitizeSettingsPatch } from './config.js';
 import { JanitorClient } from './janitor/client.js';
+import { CharacterScanJobs, scanCharacters } from './janitor/characters.js';
 import { Bridge, BridgeError } from './bridge.js';
 import { createOpenAiServer } from './server/openai.js';
 import { ORIGIN, SUPABASE_ANON_KEY, SUPABASE_STORAGE_KEY, SUPABASE_URL } from './janitor/constants.js';
@@ -32,6 +33,7 @@ function windowIcon() {
 let settingsStore;
 let janitorSession;
 let client;
+let characterScans = null;
 let bridge;
 let consoleStore;
 let controlWindow = null;
@@ -2139,6 +2141,8 @@ async function startServer() {
     runPageSwipeNav,
     runNewChat: createNewJanitorChat,
     exportCurrentChat: exportCurrentJanitorChat,
+    startCharacterScan: () => characterScans.start(),
+    getCharacterScan: (jobId) => characterScans.get(jobId),
     getEffectiveSettings: () => ({ ...effectiveAccount }),
   });
   try {
@@ -2277,6 +2281,42 @@ app.whenReady().then(async () => {
     fetch: (url, init) => janitorSession.fetch(url, init),
     getSession: getAuthSession,
     onLog: log,
+  });
+  characterScans = new CharacterScanJobs({
+    scan: (options) => scanCharacters(client, options),
+    onFinish: (job) => {
+      if (job.status === 'done') {
+        const result = job.result ?? {};
+        const found = Number(result.found) || 0;
+        const read = Number(result.read) || 0;
+        const failed = Number(result.failed) || 0;
+        const sourceCounts = Object.values(result.sources ?? {})
+          .map((source) => `${source.label ?? 'Source'}: ${Number(source.found) || 0}`)
+          .join(', ');
+        log('info', `Character scan finished: found ${found}, read ${read}, could not read ${failed}.`);
+        consoleStore?.add({
+          kind: 'characters',
+          tone: failed > 0 ? 'warn' : 'ok',
+          title: 'JanitorAI characters scanned',
+          details: [
+            { label: 'Found', value: String(found) },
+            { label: 'Read', value: String(read) },
+            { label: 'Could not read', value: String(failed) },
+            ...(sourceCounts ? [{ label: 'Sources', value: sourceCounts }] : []),
+            { label: 'Source', value: 'Sync characters in JaniTavern Extra' },
+          ],
+        });
+      } else {
+        const message = job.error || 'Character scan failed.';
+        log('error', `Character scan failed: ${message}`);
+        consoleStore?.add({
+          kind: 'error',
+          title: 'Character scan failed',
+          error: message,
+          details: [{ label: 'Source', value: 'Sync characters in JaniTavern Extra' }],
+        });
+      }
+    },
   });
   bridge = new Bridge({
     client,

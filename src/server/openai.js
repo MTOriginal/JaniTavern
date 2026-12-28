@@ -370,6 +370,8 @@ export function createOpenAiServer({
   runPageSwipeNav = null,
   runNewChat = null,
   exportCurrentChat = null,
+  startCharacterScan = null,
+  getCharacterScan = null,
   getEffectiveSettings = null,
 }) {
   const openChatState = { regenerateArmedAt: 0, continueArmedAt: 0 };
@@ -867,6 +869,82 @@ export function createOpenAiServer({
           onConsole({ kind: 'error', title: 'Import Current Chat failed', error: payload.message });
           sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
         }
+        return;
+      }
+
+      if (url.pathname === '/jani/characters/scan') {
+        const denied = checkExtensionAccess(req, getSettings());
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/characters/scan.`, { code: 'method_not_allowed' });
+          return;
+        }
+        if (typeof startCharacterScan !== 'function') {
+          sendApiError(res, 503, 'Character scanning is not available. Restart JaniTavern before using Sync characters.', {
+            code: 'CHARACTER_SCAN_UNAVAILABLE',
+          });
+          return;
+        }
+        try {
+          const job = startCharacterScan();
+          if (!job || !job.jobId) {
+            throw new Error('Character scan did not start.');
+          }
+          if (!job.reused) {
+            onLog('info', 'Started a JanitorAI character scan from SillyTavern.');
+            onConsole({
+              kind: 'characters',
+              tone: 'ok',
+              title: 'Character scan started',
+              details: [{ label: 'Source', value: 'Sync characters in JaniTavern Extra' }],
+            });
+          }
+          sendJson(res, 202, { ok: true, ...job });
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          onLog('error', `Character scan failed to start: ${payload.message}`);
+          onConsole({ kind: 'error', title: 'Character scan failed to start', error: payload.message });
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+        }
+        return;
+      }
+
+      const scanJobMatch = /^\/jani\/characters\/scan\/([^/]+)$/.exec(url.pathname);
+      if (scanJobMatch) {
+        const denied = checkExtensionAccess(req, getSettings());
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'GET') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/characters/scan/{jobId}.`, {
+            code: 'method_not_allowed',
+          });
+          return;
+        }
+        if (typeof getCharacterScan !== 'function') {
+          sendApiError(res, 503, 'Character scanning is not available. Restart JaniTavern before using Sync characters.', {
+            code: 'CHARACTER_SCAN_UNAVAILABLE',
+          });
+          return;
+        }
+        let jobId = scanJobMatch[1];
+        try {
+          jobId = decodeURIComponent(jobId);
+        } catch {
+          // Keep the raw path segment when it is not valid percent-encoding.
+        }
+        const job = getCharacterScan(jobId);
+        if (!job) {
+          sendApiError(res, 404, 'That character scan is no longer available. Run Sync characters again.', {
+            code: 'CHARACTER_SCAN_NOT_FOUND',
+          });
+          return;
+        }
+        sendJson(res, 200, { ok: true, ...job });
         return;
       }
 

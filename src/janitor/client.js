@@ -134,6 +134,22 @@ export class JanitorClient {
     return this.request('GET', `/chats/${encodeURIComponent(String(chatId))}`);
   }
 
+  async listOwnedCharacters({ page = 1 } = {}) {
+    return this.request('GET', '/characters/v2/mine', { query: { page } });
+  }
+
+  async getFavoriteCharacters() {
+    return this.request('GET', '/favorites/myfavorites');
+  }
+
+  async getChatCharacters() {
+    return this.request('GET', '/chats/character-chats/mine');
+  }
+
+  async getCharacter(characterId) {
+    return this.request('GET', `/characters/${encodeURIComponent(String(characterId))}`);
+  }
+
   async createChat(characterId, { personaId } = {}) {
     const body = { character_id: characterId };
     if (personaId && personaId !== 'profile') body.persona_id = personaId;

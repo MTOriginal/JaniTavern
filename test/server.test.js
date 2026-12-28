@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createOpenAiServer } from '../src/server/openai.js';
 import { BridgeError } from '../src/bridge.js';
 import { JanitorError } from '../src/janitor/client.js';
+import { CharacterScanJobs } from '../src/janitor/characters.js';
 
 // fetch() refuses a few ports that Windows can hand out as ephemeral test ports.
 const UNSAFE_FETCH_PORTS = new Set([6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080]);
@@ -2626,4 +2627,189 @@ test('chat completions log the configured response length in requested and effec
   assert.equal(replyDetails['Effective response length'], 'Shorter (JaniTavern setting)');
   assert.equal(replyDetails['JanitorAI profile'], 'temperature 0.7, max tokens 400, response length Standard');
   assert.equal(effective[0].shortResponses, true);
+});
+
+test('starts and polls a character scan through /jani/characters/scan', async () => {
+  const logs = [];
+  const consoleEntries = [];
+  let releaseScan = null;
+  let scanCalls = 0;
+  const jobs = new CharacterScanJobs({
+    scan: async ({ onProgress }) => {
+      scanCalls += 1;
+      onProgress({
+        phase: 'details',
+        found: 3,
+        processed: 1,
+        total: 2,
+        read: 1,
+        failed: 0,
+        current: 'Mira',
+        message: 'Reading 2 of 2: Mira...',
+      });
+      await new Promise((resolve) => {
+        releaseScan = resolve;
+      });
+      return {
+        found: 3,
+        read: 2,
+        failed: 1,
+        characters: [
+          { id: 'c1', name: 'Mira' },
+          { id: 'c2', name: 'Nova' },
+        ],
+        failures: [{ id: 'c3', name: 'Ghost', reason: 'HTTP 404' }],
+        sources: { owned: { label: 'Your characters', found: 3, error: null } },
+      };
+    },
+    onFinish: (job) => {
+      logs.push({
+        level: job.status === 'done' ? 'info' : 'error',
+        message: job.status === 'done' ? 'Character scan finished: 3 found.' : `Character scan failed: ${job.error}`,
+      });
+    },
+    createId: () => 'scan-job-1',
+  });
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false }),
+    startCharacterScan: () => jobs.start(),
+    getCharacterScan: (jobId) => jobs.get(jobId),
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    let res = await fetch(`${base}/jani/characters/scan`, { method: 'POST' });
+    assert.equal(res.status, 202);
+    const started = await res.json();
+    assert.equal(started.ok, true);
+    assert.equal(started.jobId, 'scan-job-1');
+    assert.equal(started.status, 'running');
+    assert.equal(started.reused, false);
+    assert.ok(logs.some((entry) => entry.level === 'info' && /Started a JanitorAI character scan/.test(entry.message)));
+    assert.equal(consoleEntries.find((entry) => entry.kind === 'characters').title, 'Character scan started');
+
+    await new Promise((resolve) => setImmediate(resolve));
+    res = await fetch(`${base}/jani/characters/scan`, { method: 'POST' });
+    assert.equal(res.status, 202);
+    const reused = await res.json();
+    assert.equal(reused.jobId, 'scan-job-1');
+    assert.equal(reused.reused, true);
+    assert.equal(scanCalls, 1);
+    assert.equal(consoleEntries.filter((entry) => entry.kind === 'characters').length, 1);
+
+    res = await fetch(`${base}/jani/characters/scan/scan-job-1`);
+    assert.equal(res.status, 200);
+    const running = await res.json();
+    assert.equal(running.ok, true);
+    assert.equal(running.status, 'running');
+    assert.equal(running.progress.processed, 1);
+    assert.equal(running.progress.current, 'Mira');
+    assert.equal(running.result, undefined);
+
+    releaseScan();
+    await new Promise((resolve) => setImmediate(resolve));
+    res = await fetch(`${base}/jani/characters/scan/scan-job-1`);
+    const done = await res.json();
+    assert.equal(done.status, 'done');
+    assert.equal(done.result.found, 3);
+    assert.equal(done.result.read, 2);
+    assert.equal(done.result.failed, 1);
+    assert.equal(done.result.failures[0].id, 'c3');
+    assert.equal(done.progress.found, 3);
+    assert.equal(done.progress.processed, 3);
+    assert.equal(done.progress.read, 2);
+    assert.equal(done.progress.failed, 1);
+    assert.ok(logs.some((entry) => entry.level === 'info' && entry.message === 'Character scan finished: 3 found.'));
+
+    res = await fetch(`${base}/jani/characters/scan/unknown-job`);
+    assert.equal(res.status, 404);
+    assert.equal((await res.json()).error.code, 'CHARACTER_SCAN_NOT_FOUND');
+
+    res = await fetch(`${base}/jani/characters/scan`);
+    assert.equal(res.status, 405);
+    assert.equal((await res.json()).error.code, 'method_not_allowed');
+
+    res = await fetch(`${base}/jani/characters/scan/scan-job-1`, { method: 'POST' });
+    assert.equal(res.status, 405);
+    assert.equal((await res.json()).error.code, 'method_not_allowed');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('reports /jani/characters/scan as unavailable when no scanner is configured', async () => {
+  await withServer(async () => ({ content: 'x', finishReason: 'stop' }), {}, async ({ base }) => {
+    const res = await fetch(`${base}/jani/characters/scan`, { method: 'POST' });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'CHARACTER_SCAN_UNAVAILABLE');
+
+    const poll = await fetch(`${base}/jani/characters/scan/some-job`);
+    assert.equal(poll.status, 503);
+    assert.equal((await poll.json()).error.code, 'CHARACTER_SCAN_UNAVAILABLE');
+  });
+});
+
+test('protects character scan endpoints from LAN without the API key', async () => {
+  let settings = { apiKey: 'secret-token', allowLan: true, syncGenerationSettings: false };
+  let scans = 0;
+  const jobs = new CharacterScanJobs({
+    scan: async () => {
+      scans += 1;
+      return { found: 1, read: 1, failed: 0, characters: [{ id: 'c1', name: 'Mira' }], failures: [], sources: {} };
+    },
+    createId: () => `scan-lan-${scans + 1}`,
+  });
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    startCharacterScan: () => jobs.start(),
+    getCharacterScan: (jobId) => jobs.get(jobId),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const lanOrigin = 'http://192.168.1.50:8000';
+  try {
+    let res = await fetch(`${base}/jani/characters/scan`, {
+      method: 'POST',
+      headers: { origin: lanOrigin },
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'invalid_api_key');
+
+    res = await fetch(`${base}/jani/characters/scan`, {
+      method: 'POST',
+      headers: { origin: lanOrigin, authorization: 'Bearer secret-token' },
+    });
+    assert.equal(res.status, 202);
+    const started = await res.json();
+    assert.equal(started.jobId, 'scan-lan-1');
+    await new Promise((resolve) => setImmediate(resolve));
+
+    res = await fetch(`${base}/jani/characters/scan/${started.jobId}`, {
+      headers: { origin: lanOrigin },
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'invalid_api_key');
+
+    res = await fetch(`${base}/jani/characters/scan/${started.jobId}`, {
+      headers: { origin: lanOrigin, authorization: 'Bearer secret-token' },
+    });
+    assert.equal(res.status, 200);
+    const polled = await res.json();
+    assert.equal(polled.status, 'done');
+    assert.equal(scans, 1);
+
+    settings = { ...settings, allowLan: false };
+    res = await fetch(`${base}/jani/characters/scan`, {
+      method: 'POST',
+      headers: { origin: lanOrigin, authorization: 'Bearer secret-token' },
+    });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error.code, 'LOCAL_ONLY');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

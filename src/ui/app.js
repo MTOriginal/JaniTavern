@@ -69,6 +69,7 @@ const KIND_LABELS = {
   'helper-result': 'Helper result',
   settings: 'Settings',
   edit: 'Edit',
+  characters: 'Characters',
   'new-chat': 'New chat',
   export: 'Export',
   error: 'Error',
