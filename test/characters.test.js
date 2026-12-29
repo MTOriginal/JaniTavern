@@ -21,6 +21,7 @@ test('JanitorClient character endpoints use the right HAMPTER paths and auth', a
   await client.getFavoriteCharacters();
   await client.getChatCharacters();
   await client.getChatCharacters({ page: 2, pageSize: 30 });
+  await client.listCharacterChats('char/with space', { page: 2, pageSize: 10, sortDirection: 'asc' });
   await client.getCharacter('char/with space');
 
   assert.deepEqual(
@@ -30,6 +31,7 @@ test('JanitorClient character endpoints use the right HAMPTER paths and auth', a
       'GET https://janitorai.com/hampter/favorites/myfavorites',
       'GET https://janitorai.com/hampter/chats/character-chats?sortBy=latest&includePublishedCount=true',
       'GET https://janitorai.com/hampter/chats/character-chats?page=2&pageSize=30&sortBy=latest&includePublishedCount=true',
+      'GET https://janitorai.com/hampter/chats/character/char%2Fwith%20space/chats?page=2&pageSize=10&sortDirection=asc',
       'GET https://janitorai.com/hampter/characters/char%2Fwith%20space',
     ],
   );

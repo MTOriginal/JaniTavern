@@ -2277,6 +2277,210 @@ test('reports /jani/import-current-chat as unavailable when no exporter is confi
   });
 });
 
+test('returns the open JanitorAI chat transcript through /jani/chats/messages', async () => {
+  const calls = [];
+  const transcript = {
+    chatId: 'chat-7',
+    characterId: 'char-1',
+    characterName: 'Mira',
+    summary: 'Test chat',
+    isPublic: false,
+    updatedAt: '2026-12-30T00:00:00.000Z',
+    messages: [
+      { role: 'assistant', name: 'Mira', text: 'Hello there', id: 'm1', personaId: null, createdAt: null },
+      { role: 'user', name: 'User', text: 'Hi Mira', id: 'm2', personaId: 'p1', createdAt: null },
+    ],
+  };
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false }),
+    getChatTranscript: async (options) => {
+      calls.push(options);
+      return transcript;
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    let res = await fetch(`${base}/jani/chats/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, ...transcript });
+
+    res = await fetch(`${base}/jani/chats/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chatId: 'chat-2' }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(calls, [{ chatId: undefined }, { chatId: 'chat-2' }]);
+
+    res = await fetch(`${base}/jani/chats/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chatId: '   ' }),
+    });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_CHAT_ID');
+
+    res = await fetch(`${base}/jani/chats/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(['not-an-object']),
+    });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_CHAT_SYNC_REQUEST');
+
+    res = await fetch(`${base}/jani/chats/messages`);
+    assert.equal(res.status, 405);
+    assert.equal((await res.json()).error.code, 'method_not_allowed');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('reports /jani/chats/messages as unavailable when no transcript provider is configured', async () => {
+  await withServer(async () => ({ content: 'x', finishReason: 'stop' }), {}, async ({ base }) => {
+    const res = await fetch(`${base}/jani/chats/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'CHAT_SYNC_UNAVAILABLE');
+  });
+});
+
+test('lists JanitorAI chats for a character through /jani/chats/list', async () => {
+  const calls = [];
+  const result = {
+    characterId: 'char-1',
+    total: 2,
+    chats: [
+      { id: 'chat-1', characterId: 'char-1', characterName: 'Mira', summary: 'One', messageCount: 4 },
+      { id: 'chat-2', characterId: 'char-1', characterName: 'Mira', summary: 'Two', messageCount: 2 },
+    ],
+  };
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false }),
+    listJanitorChats: async (options) => {
+      calls.push(options);
+      return result;
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    let res = await fetch(`${base}/jani/chats/list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ characterId: ' char-1 ' }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, ...result });
+    assert.deepEqual(calls, [{ characterId: 'char-1' }]);
+
+    res = await fetch(`${base}/jani/chats/list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_CHARACTER_ID');
+
+    res = await fetch(`${base}/jani/chats/list`, { method: 'POST' });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_CHARACTER_ID');
+
+    res = await fetch(`${base}/jani/chats/list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(['not-an-object']),
+    });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_CHAT_SYNC_REQUEST');
+
+    res = await fetch(`${base}/jani/chats/list`);
+    assert.equal(res.status, 405);
+    assert.equal((await res.json()).error.code, 'method_not_allowed');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('protects chat-sync endpoints from LAN without the API key', async () => {
+  let settings = { apiKey: 'secret-token', allowLan: true, syncGenerationSettings: false };
+  let calls = 0;
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    getChatTranscript: async () => {
+      calls += 1;
+      return { chatId: 'chat-1', messages: [] };
+    },
+    listJanitorChats: async ({ characterId }) => {
+      calls += 1;
+      return { characterId, chats: [], total: 0 };
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const lanOrigin = 'http://192.168.1.50:8000';
+  try {
+    const requests = [
+      ['/jani/chats/messages', {}],
+      ['/jani/chats/list', { characterId: 'char-1' }],
+    ];
+    for (const [path, body] of requests) {
+      let res = await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: lanOrigin },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 401);
+      assert.equal((await res.json()).error.code, 'invalid_api_key');
+
+      res = await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: lanOrigin,
+          authorization: 'Bearer secret-token',
+        },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 200);
+    }
+    assert.equal(calls, 2);
+
+    settings = { ...settings, allowLan: false };
+    const res = await fetch(`${base}/jani/chats/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: lanOrigin },
+      body: '{}',
+    });
+    assert.equal(res.status, 403);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('reports /jani/chats/list as unavailable when no chat lister is configured', async () => {
+  await withServer(async () => ({ content: 'x', finishReason: 'stop' }), {}, async ({ base }) => {
+    const res = await fetch(`${base}/jani/chats/list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ characterId: 'char-1' }),
+    });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'CHAT_SYNC_UNAVAILABLE');
+  });
+});
+
 test('protects /jani/new-chat and /jani/import-current-chat from LAN without the API key', async () => {
   let settings = { apiKey: 'secret-token', allowLan: true, syncGenerationSettings: false };
   let calls = 0;

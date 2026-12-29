@@ -129,7 +129,7 @@ JaniTavern Extra adds a **JTavern** button next to SillyTavern's message box wit
 
 #### Chat Management
 
-**Chat Management** opens a centered window in SillyTavern with tabs at the top, a separator, and the selected tab's content below. The **Character Management** tab has **Full scan** and **Quick scan** actions plus a synced-cache summary; the **Chat Management** tab is a placeholder for future tools.
+**Chat Management** opens a centered window in SillyTavern with tabs at the top, a separator, and the selected tab's content below. The **Character Management** tab has **Full scan** and **Quick scan** actions, a synced-cache summary, a realtime **Search...** field between **Select all** and the selection summary, and toggle filters for character type (SFW/NSFW, Public/Private, Owned/Not owned, Favorites/Non-favorites). Filters combine across groups, selecting all characters applies only to the visible filtered rows, and the selection summary shows how many shown rows are selected alongside the total. The **Chat Management** tab has **Sync Messages** and **Sync Chats** actions for comparing SillyTavern chats with JanitorAI chats.
 
 **Full scan** calls `POST /jani/characters/scan` with `{ "mode": "full" }` and **Quick scan** calls it with `{ "mode": "quick" }`; either starts or reuses one background scan job in JaniTavern and returns its snapshot immediately. The extension polls `GET /jani/characters/scan/{jobId}` about every 400 ms while JaniTavern scans JanitorAI:
 
@@ -150,6 +150,14 @@ For the **Enhance** and **Write** helpers, JaniTavern drives the real JanitorAI 
 
 Each menu entry can be hidden under **Extensions -> JaniTavern Extra**. The helpers use JanitorAI's own persona and chat context, do not call SillyTavern's prompt generator, and do not add messages to the SillyTavern chat. **Open New Chat** and **Import Current Chat** work in new-chat or open-chat mode, require a single SillyTavern character (not a group), and need JanitorAI open on a signed-in character chat. **Import Current Chat** exports the chat that is open in the JanitorAI window and uses the messages that JanitorAI lists for it, including the most recent reply; non-selected reply alternatives are skipped and continuation chunks are folded into their reply, so the imported message count matches what JanitorAI displays. With the default **Switch the JanitorAI window to each new chat** behavior, **Write** sees the latest response in the new chat instead of only the bot's opening message. If the JanitorAI window stays on the open chat, helpers use whatever conversation is currently open there. If a helper times out or fails, JaniTavern discards the helper result when possible and restores the original JanitorAI composer text. The JanitorAI window must be open on a signed-in character chat. **Swipe**, the **swipe arrows**, **Continue**, and **Live Edit** additionally require open-chat mode (**Start a new JanitorAI chat for every prompt** off) and SillyTavern's chat completion to point at JaniTavern. If the JanitorAI reply does not have the target alternative or an arrow is missing or disabled, `POST /jani/swipe` reports an error instead of generating a new alternative. **Live Edit** is hidden and rejected on the initial greeting because JanitorAI cannot edit first messages.
 
+#### Chat Management sync
+
+The **Chat Management** tab compares chats without uploading or changing anything in JanitorAI:
+
+- **Sync Messages** calls `POST /jani/chats/messages` with `{}` to read the chat that is currently open in the JaniTavern window. JaniTavern fetches that chat through its signed-in session and returns `{ "ok": true, "chatId", "characterId", "characterName", "summary", "isPublic", "updatedAt", "messages": [{ "role", "name", "text", "id", "personaId", "createdAt" }] }` using the same transcript rules as Import Current Chat (newest reply kept, other reply alternatives skipped, continuations folded). If no JanitorAI character chat is open, the endpoint returns HTTP 409 `NO_TARGET`. The extension compares every non-system SillyTavern message of the open chat in order against that transcript by normalized role and text (Unicode NFKC, collapsed whitespace, zero-width characters removed) and marks each message synced or failed.
+- **Sync Chats** reads every SillyTavern chat of the selected character through SillyTavern's `/api/characters/chats` and `/api/chats/get` endpoints and lists the character's JanitorAI chats through `POST /jani/chats/list` with `{ "characterId": "<id>" }`, which pages `GET /hampter/chats/character/{characterId}/chats` (30 per page, up to 50 pages) and returns `{ "ok": true, "characterId", "total", "chats": [{ "id", "characterId", "characterName", "summary", "lastMessagePreview", "messageCount", "isPublic", "updatedAt", "createdAt", "personaId" }] }`. It then reads each JanitorAI chat through `POST /jani/chats/messages` with `{ "chatId": "<id>" }` and assigns SillyTavern chats to JanitorAI chats one-to-one by the highest number of exactly matched messages (ties broken by message ratio, transcript coverage, lack of failures, then newest JanitorAI chat). SillyTavern chats with no matching JanitorAI chat have all their messages marked failed.
+- Both endpoints validate their JSON body (`INVALID_CHAT_SYNC_REQUEST`, `INVALID_CHAT_ID`, `INVALID_CHARACTER_ID`), return HTTP 503 `CHAT_SYNC_UNAVAILABLE` if the provider is not wired, and use the same local/LAN and API-key access checks as the other `/jani/*` endpoints. When no chat is open, `/jani/chats/messages` returns HTTP 409 `NO_TARGET`, and when a `chatId` is supplied it reads that chat even if the JanitorAI window is showing a different one.
+
 ## Control panel
 
 - **Connection**: shows the signed-in JanitorAI username/handle and plan, the active JanitorAI chat target, and buttons to open JanitorAI or clear the saved session.
@@ -165,7 +173,7 @@ Each menu entry can be hidden under **Extensions -> JaniTavern Extra**. The help
 
 Open **Settings** and tick **Allow connections from other devices on my local network**, then save. The server restarts on `0.0.0.0` and the control panel lists the Base URLs to use from other devices, for example `http://192.168.1.3:7777/v1`. If a device cannot connect, allow JaniTavern through Windows Firewall for private networks.
 
-LAN mode covers chat completions, **JaniTavern Extra** menu actions and swipe arrows (including Open New Chat, Import Current Chat, Swipe, Continue, Live Edit, and `/jani/swipe` navigation), Chat Management character scans and cache (including `/jani/characters/scan`, `/jani/characters/scan/{jobId}`, and `/jani/characters/cache`), app settings sync, and generation settings sync. SillyTavern on the other device reads the Base URL from **Chat Completion -> Custom** and uses it for the extension too. If JaniTavern has an API key set, enter the same key in SillyTavern's custom API key field and in **Extensions -> JaniTavern Extra -> JaniTavern API key**; without it the extension endpoints return HTTP 401. Without an API key, LAN mode accepts extension requests from any device that can reach JaniTavern on the network.
+LAN mode covers chat completions, **JaniTavern Extra** menu actions and swipe arrows (including Open New Chat, Import Current Chat, Swipe, Continue, Live Edit, and `/jani/swipe` navigation), Chat Management character scans, cache, and chat sync (including `/jani/characters/scan`, `/jani/characters/scan/{jobId}`, `/jani/characters/cache`, `/jani/chats/messages`, and `/jani/chats/list`), app settings sync, and generation settings sync. SillyTavern on the other device reads the Base URL from **Chat Completion -> Custom** and uses it for the extension too. If JaniTavern has an API key set, enter the same key in SillyTavern's custom API key field and in **Extensions -> JaniTavern Extra -> JaniTavern API key**; without it the extension endpoints return HTTP 401. Without an API key, LAN mode accepts extension requests from any device that can reach JaniTavern on the network.
 
 Enabling LAN mode exposes the endpoint to everyone on your network. Set an API key in JaniTavern and use the same key in SillyTavern before enabling it on a network you do not fully trust, and turn it off when you are done.
 
@@ -194,16 +202,16 @@ Outputs are written to `dist/`:
 
 | Command | Output |
 | --- | --- |
-| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.115.exe` |
-| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.115.exe` |
-| `npm run dist:zip` | `dist/JaniTavern-0.1.115-win-x64.zip` |
+| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.116.exe` |
+| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.116.exe` |
+| `npm run dist:zip` | `dist/JaniTavern-0.1.116-win-x64.zip` |
 
 The version in file names follows `package.json`. The app icon is `src/ui/icon.ico` (Windows/builder/installer) and `src/ui/icon.png` (window and UI favicon).
 
 ## Project layout
 
 - `src/main.js`, `src/preload.cjs`, `src/ui/` — Electron shell, embedded JanitorAI window, page helpers, open-chat page driving, account/settings refresh, console store, and control panel with Settings dialog
-- `src/server/openai.js` — local/LAN server: `/v1/models`, `/v1/chat/completions` (new-chat or open-chat mode), `/health`, `/jani/generation-settings`, `/jani/helper`, `/jani/regenerate`, `/jani/continue`, `/jani/edit`, `/jani/swipe`, `/jani/new-chat`, `/jani/import-current-chat`, `/jani/characters/scan`, `/jani/characters/scan/{jobId}`, and `/jani/characters/cache` (extension endpoints are local-only unless LAN mode is enabled)
+- `src/server/openai.js` — local/LAN server: `/v1/models`, `/v1/chat/completions` (new-chat or open-chat mode), `/health`, `/jani/generation-settings`, `/jani/helper`, `/jani/regenerate`, `/jani/continue`, `/jani/edit`, `/jani/swipe`, `/jani/new-chat`, `/jani/import-current-chat`, `/jani/characters/scan`, `/jani/characters/scan/{jobId}`, `/jani/characters/cache`, `/jani/chats/messages`, and `/jani/chats/list` (extension endpoints are local-only unless LAN mode is enabled)
 - `src/bridge.js` — one-prompt-to-one-fresh-chat flow and effective generation metadata
 - `src/chat-export.js` — HTML transcript export, HTML parsing, and SillyTavern JSON conversion for Import Current Chat
 - `src/lib/think.js` — splits reasoning blocks out of page replies and keeps live forward streaming safe around partial tags

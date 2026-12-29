@@ -12,7 +12,7 @@ import { FREE_CONTEXT_LIMIT, PLUS_CONTEXT_LIMIT, deriveAccountPlan } from './jan
 import { sessionFromCookies, sessionFromJson } from './janitor/session.js';
 import { lanUrls } from './network.js';
 import { createConsoleStore } from './console.js';
-import { buildChatExport } from './chat-export.js';
+import { buildChatExport, collectTranscriptMessages } from './chat-export.js';
 import { redactText } from './lib/redact.js';
 import { splitThinkContent, streamThinkContent } from './lib/think.js';
 
@@ -2105,6 +2105,92 @@ async function exportCurrentJanitorChat() {
   return buildChatExport(view, { chatId });
 }
 
+function normalizeJanitorChatListEntry(raw, fallbackCharacterId = null) {
+  if (!raw || typeof raw !== 'object') return null;
+  const nested = raw.chat && typeof raw.chat === 'object' ? raw.chat : null;
+  const idValue = raw.id ?? nested?.id;
+  if (idValue == null || !String(idValue).trim()) return null;
+  const countValue = raw.chat_count ?? raw.message_count ?? raw.messageCount ?? nested?.chat_count;
+  const count = Number.isFinite(Number(countValue)) ? Number(countValue) : null;
+  const summary = raw.summary ?? raw.name ?? raw.title ?? nested?.summary ?? '';
+  const preview = raw.last_message_preview ?? raw.lastMessagePreview ?? '';
+  const updatedAt = raw.updated_at ?? raw.updatedAt ?? nested?.updated_at ?? null;
+  const createdAt = raw.created_at ?? raw.createdAt ?? nested?.created_at ?? null;
+  return {
+    id: String(idValue),
+    characterId: String(raw.character_id ?? raw.characterId ?? nested?.character_id ?? fallbackCharacterId ?? ''),
+    characterName: String(raw.character_name ?? raw.characterName ?? raw.character?.name ?? ''),
+    summary: typeof summary === 'string' ? summary : '',
+    lastMessagePreview: typeof preview === 'string' ? preview : '',
+    messageCount: count,
+    isPublic: Boolean(raw.is_public ?? raw.isPublic ?? nested?.is_public),
+    updatedAt: typeof updatedAt === 'string' ? updatedAt : null,
+    createdAt: typeof createdAt === 'string' ? createdAt : null,
+    personaId: raw.persona_id ?? raw.personaId ?? nested?.persona_id ?? null,
+  };
+}
+
+async function getJanitorChatTranscript({ chatId } = {}) {
+  const resolvedId = chatId != null && String(chatId).trim() ? String(chatId).trim() : target?.chatId;
+  if (!resolvedId) {
+    throw new BridgeError(
+      'Open a character chat in the JanitorAI window before syncing messages.',
+      { code: 'NO_TARGET', status: 409 },
+    );
+  }
+  const view = await client.getChat(resolvedId);
+  if (!view?.chat) {
+    throw new BridgeError('JanitorAI did not return that chat.', { code: 'CHAT_NOT_FOUND', status: 404 });
+  }
+  const chat = view.chat;
+  const characterId = chat.character_id ?? view.character?.id ?? target?.characterId ?? null;
+  return {
+    chatId: String(chat.id ?? resolvedId),
+    characterId: characterId == null ? null : String(characterId),
+    characterName: String(view.character?.name || chat.character_name || target?.characterName || ''),
+    summary: typeof chat.summary === 'string' ? chat.summary : '',
+    isPublic: Boolean(chat.is_public),
+    updatedAt: typeof chat.updated_at === 'string' ? chat.updated_at : null,
+    messages: collectTranscriptMessages(view),
+  };
+}
+
+async function listJanitorCharacterChats({ characterId } = {}) {
+  const id = characterId == null ? '' : String(characterId).trim();
+  if (!id) {
+    throw new BridgeError('A JanitorAI character id is required to list chats.', {
+      code: 'INVALID_CHARACTER_ID',
+      status: 400,
+    });
+  }
+  const chats = [];
+  const seen = new Set();
+  let total = null;
+  const pageSize = 30;
+  const maxPages = 50;
+  for (let page = 1; page <= maxPages; page += 1) {
+    const payload = await client.listCharacterChats(id, { page, pageSize, sortDirection: 'desc' });
+    const list = Array.isArray(payload) ? payload : Array.isArray(payload?.chats) ? payload.chats : [];
+    if (payload && !Array.isArray(payload)) {
+      const reported = Number(payload.totalChats);
+      if (Number.isFinite(reported) && reported >= 0) total = reported;
+    }
+    for (const raw of list) {
+      const chat = normalizeJanitorChatListEntry(raw, id);
+      if (!chat || seen.has(chat.id)) continue;
+      seen.add(chat.id);
+      chats.push(chat);
+    }
+    const hasMore = payload && !Array.isArray(payload) ? Boolean(payload.hasMore) : false;
+    if (!hasMore || list.length === 0) break;
+  }
+  return {
+    characterId: id,
+    total: total ?? chats.length,
+    chats,
+  };
+}
+
 function handleReplySaved(info) {
   if (!info?.chatId) return;
   const chatId = String(info.chatId);
@@ -2244,6 +2330,8 @@ async function startServer() {
     runPageSwipeNav,
     runNewChat: createNewJanitorChat,
     exportCurrentChat: exportCurrentJanitorChat,
+    getChatTranscript: getJanitorChatTranscript,
+    listJanitorChats: listJanitorCharacterChats,
     startCharacterScan: (options) => characterScans.start(options),
     getCharacterScan: (jobId) => characterScans.get(jobId),
     getCharacterCache: () => characterCache?.summary() ?? { count: 0, updatedAt: null, characters: [] },

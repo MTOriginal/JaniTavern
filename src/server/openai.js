@@ -370,6 +370,8 @@ export function createOpenAiServer({
   runPageSwipeNav = null,
   runNewChat = null,
   exportCurrentChat = null,
+  getChatTranscript = null,
+  listJanitorChats = null,
   startCharacterScan = null,
   getCharacterScan = null,
   getCharacterCache = null,
@@ -868,6 +870,92 @@ export function createOpenAiServer({
           const payload = publicErrorPayload(err);
           onLog('error', `Import Current Chat failed: ${payload.message}`);
           onConsole({ kind: 'error', title: 'Import Current Chat failed', error: payload.message });
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+        }
+        return;
+      }
+
+      if (url.pathname === '/jani/chats/messages') {
+        const denied = checkExtensionAccess(req, getSettings());
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/chats/messages.`, { code: 'method_not_allowed' });
+          return;
+        }
+        if (typeof getChatTranscript !== 'function') {
+          sendApiError(res, 503, 'Chat message sync is not available. Restart JaniTavern before using Chat Management.', {
+            code: 'CHAT_SYNC_UNAVAILABLE',
+          });
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+          return;
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendApiError(res, 400, 'Request body must be a JSON object.', { code: 'INVALID_CHAT_SYNC_REQUEST' });
+          return;
+        }
+        if (body.chatId !== undefined && body.chatId !== null && (typeof body.chatId !== 'string' || !body.chatId.trim())) {
+          sendApiError(res, 400, 'chatId must be a non-empty string when provided.', { code: 'INVALID_CHAT_ID' });
+          return;
+        }
+        try {
+          const result = await getChatTranscript({ chatId: body.chatId || undefined });
+          sendJson(res, 200, { ok: true, ...(result || {}) });
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          onLog('error', `Chat message sync failed: ${payload.message}`);
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+        }
+        return;
+      }
+
+      if (url.pathname === '/jani/chats/list') {
+        const denied = checkExtensionAccess(req, getSettings());
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/chats/list.`, { code: 'method_not_allowed' });
+          return;
+        }
+        if (typeof listJanitorChats !== 'function') {
+          sendApiError(res, 503, 'Chat listing is not available. Restart JaniTavern before using Chat Management.', {
+            code: 'CHAT_SYNC_UNAVAILABLE',
+          });
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+          return;
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendApiError(res, 400, 'Request body must be a JSON object.', { code: 'INVALID_CHAT_SYNC_REQUEST' });
+          return;
+        }
+        if (typeof body.characterId !== 'string' || !body.characterId.trim()) {
+          sendApiError(res, 400, 'characterId is required.', { code: 'INVALID_CHARACTER_ID' });
+          return;
+        }
+        try {
+          const result = await listJanitorChats({ characterId: body.characterId.trim() });
+          sendJson(res, 200, { ok: true, ...(result || {}) });
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          onLog('error', `Character chat list failed: ${payload.message}`);
           sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
         }
         return;

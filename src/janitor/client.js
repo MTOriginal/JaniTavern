@@ -153,6 +153,12 @@ export class JanitorClient {
     });
   }
 
+  async listCharacterChats(characterId, { page = 1, pageSize = 30, sortDirection = 'desc' } = {}) {
+    return this.request('GET', `/chats/character/${encodeURIComponent(String(characterId))}/chats`, {
+      query: { page, pageSize, sortDirection },
+    });
+  }
+
   async getCharacter(characterId) {
     return this.request('GET', `/characters/${encodeURIComponent(String(characterId))}`);
   }
