@@ -223,6 +223,8 @@ function extractDetail(raw) {
     firstMessage,
     alternateGreetings,
     exampleDialogs: firstText(node.example_dialogs, node.mes_example),
+    showDefinition: typeof node.showdefinition === 'boolean' ? node.showdefinition : null,
+    showDefinitionOverride: typeof node.showDefinitionOverride === 'boolean' ? node.showDefinitionOverride : null,
   };
 }
 
@@ -245,8 +247,10 @@ function applyDetail(summary, detail) {
   return summary;
 }
 
-export async function scanCharacters(client, { onProgress = () => {}, maxPages = MAX_LIST_PAGES } = {}) {
+export async function scanCharacters(client, { onProgress = () => {}, maxPages = MAX_LIST_PAGES, mode = 'full', cache = null } = {}) {
   if (!client || typeof client !== 'object') throw new TypeError('scanCharacters needs a JanitorAI client.');
+  const quick = mode === 'quick';
+  const activeCache = cache && typeof cache.has === 'function' && typeof cache.setMany === 'function' ? cache : null;
   const report = (patch) => {
     try {
       onProgress(patch);
@@ -276,6 +280,7 @@ export async function scanCharacters(client, { onProgress = () => {}, maxPages =
       total: found.size,
       read: 0,
       failed: failures.length,
+      skipped: 0,
       current: '',
       message,
       sources: sourceSnapshot(),
@@ -375,6 +380,17 @@ export async function scanCharacters(client, { onProgress = () => {}, maxPages =
     if (firstError) throw new Error(`Could not scan JanitorAI characters: ${firstError}`);
   }
 
+  const discovered = found.size + failures.length;
+  const skippedIds = new Set();
+  if (quick && activeCache) {
+    for (const id of [...found.keys()]) {
+      if (activeCache.has(id)) {
+        skippedIds.add(id);
+        found.delete(id);
+      }
+    }
+  }
+  const skipped = skippedIds.size;
   const total = found.size;
   const preFailures = failures.length;
   const baseFound = total + preFailures;
@@ -382,6 +398,7 @@ export async function scanCharacters(client, { onProgress = () => {}, maxPages =
   let processed = 0;
   let read = 0;
   let failedCount = preFailures;
+  const quickNote = skipped > 0 ? ` (${skipped} previously synced skipped)` : '';
   report({
     phase: 'details',
     found: baseFound,
@@ -389,8 +406,13 @@ export async function scanCharacters(client, { onProgress = () => {}, maxPages =
     total,
     read: 0,
     failed: failedCount,
+    skipped,
     current: '',
-    message: total > 0 ? `Reading ${total} character${total === 1 ? '' : 's'}...` : 'No characters found.',
+    message: total > 0
+      ? `Reading ${total} character${total === 1 ? '' : 's'}${quickNote}...`
+      : skipped > 0
+        ? `All ${skipped} character${skipped === 1 ? '' : 's'} already synced (${skipped} previously synced skipped).`
+        : 'No characters found.',
     sources: sourceSnapshot(),
   });
 
@@ -404,6 +426,7 @@ export async function scanCharacters(client, { onProgress = () => {}, maxPages =
       total,
       read,
       failed: failedCount,
+      skipped,
       current: label,
       message: `Reading ${processed} of ${total}: ${label}...`,
       sources: sourceSnapshot(),
@@ -416,6 +439,14 @@ export async function scanCharacters(client, { onProgress = () => {}, maxPages =
     } catch (err) {
       detailError = cleanError(err);
     }
+    const owned = summary.sources.includes('owned');
+    const definitionHidden = Boolean(
+      detail
+      && !owned
+      && (detail.showDefinition === false || detail.showDefinitionOverride === false)
+      && detail.showDefinition !== true
+      && detail.showDefinitionOverride !== true,
+    );
     applyDetail(summary, detail);
 
     const name = summary.name || label;
@@ -441,7 +472,7 @@ export async function scanCharacters(client, { onProgress = () => {}, maxPages =
         creatorName: summary.creatorName || '',
         isPublic: summary.isPublic,
         isNsfw: summary.isNsfw,
-        owned: summary.sources.includes('owned'),
+        owned,
         sources: [...summary.sources],
         tags: [...summary.tags],
         personality: htmlToText(summary.personality || ''),
@@ -449,6 +480,7 @@ export async function scanCharacters(client, { onProgress = () => {}, maxPages =
         firstMessage: htmlToText(summary.firstMessage || ''),
         exampleDialogs: htmlToText(summary.exampleDialogs || ''),
         alternateGreetings: (summary.alternateGreetings || []).map((item) => htmlToText(item)).filter(Boolean),
+        definitionHidden,
         status: detailError ? 'partial' : 'ready',
         warning: detailError
           ? `Full character details could not be read (${detailError}); using list data instead.`
@@ -463,14 +495,28 @@ export async function scanCharacters(client, { onProgress = () => {}, maxPages =
       total,
       read,
       failed: failedCount,
+      skipped,
       current: label,
       message: `Read ${processed} of ${total} character${total === 1 ? '' : 's'}...`,
       sources: sourceSnapshot(),
     });
   }
 
+  if (activeCache && characters.length > 0) {
+    try {
+      activeCache.setMany(characters);
+    } catch {
+      // Cache persistence must never discard a completed scan.
+    }
+  }
+
+  const cacheSize = activeCache && typeof activeCache.count === 'number' ? activeCache.count : undefined;
   const result = {
     generatedAt: new Date().toISOString(),
+    mode: quick ? 'quick' : 'full',
+    discovered,
+    skipped,
+    ...(cacheSize !== undefined ? { cacheSize } : {}),
     found: characters.length + failures.length,
     read: characters.length,
     failed: failures.length,
@@ -485,6 +531,7 @@ export async function scanCharacters(client, { onProgress = () => {}, maxPages =
     total,
     read: result.read,
     failed: result.failed,
+    skipped,
     current: '',
     message: 'Scan complete.',
     sources: result.sources,
@@ -511,12 +558,14 @@ export class CharacterScanJobs {
     }
   }
 
-  start() {
+  start(options = {}) {
     const now = this.now();
     this.cleanup(now);
     for (const job of this.jobs.values()) {
       if (job.status === 'running') return { ...this.snapshot(job), reused: true };
     }
+    const scanOptions = options && typeof options === 'object' && !Array.isArray(options) ? { ...options } : {};
+    const quick = scanOptions.mode === 'quick';
 
     const job = {
       id: this.createId(),
@@ -531,8 +580,9 @@ export class CharacterScanJobs {
         total: 0,
         read: 0,
         failed: 0,
+        skipped: 0,
         current: '',
-        message: 'Starting character scan...',
+        message: quick ? 'Starting quick character scan...' : 'Starting character scan...',
       },
       result: null,
       error: null,
@@ -542,6 +592,7 @@ export class CharacterScanJobs {
     Promise.resolve()
       .then(() =>
         this.scan({
+          ...scanOptions,
           onProgress: (patch) => {
             if (job.status !== 'running' || !patch || typeof patch !== 'object') return;
             const next = { ...job.progress };
@@ -563,6 +614,7 @@ export class CharacterScanJobs {
         const found = Number(summary.found) || 0;
         const read = Number(summary.read) || 0;
         const failed = Number(summary.failed) || 0;
+        const skipped = Number(summary.skipped) || 0;
         job.progress = {
           ...job.progress,
           phase: 'done',
@@ -571,6 +623,7 @@ export class CharacterScanJobs {
           total: found,
           read,
           failed,
+          skipped,
           current: '',
           message: 'Scan complete.',
         };

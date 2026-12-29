@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { SettingsStore, sanitizeSettingsPatch } from './config.js';
 import { JanitorClient } from './janitor/client.js';
 import { CharacterScanJobs, scanCharacters } from './janitor/characters.js';
+import { CharacterCache } from './janitor/character-cache.js';
 import { Bridge, BridgeError } from './bridge.js';
 import { createOpenAiServer } from './server/openai.js';
 import { ORIGIN, SUPABASE_ANON_KEY, SUPABASE_STORAGE_KEY, SUPABASE_URL } from './janitor/constants.js';
@@ -34,6 +35,7 @@ let settingsStore;
 let janitorSession;
 let client;
 let characterScans = null;
+let characterCache = null;
 let bridge;
 let consoleStore;
 let controlWindow = null;
@@ -2242,8 +2244,9 @@ async function startServer() {
     runPageSwipeNav,
     runNewChat: createNewJanitorChat,
     exportCurrentChat: exportCurrentJanitorChat,
-    startCharacterScan: () => characterScans.start(),
+    startCharacterScan: (options) => characterScans.start(options),
     getCharacterScan: (jobId) => characterScans.get(jobId),
+    getCharacterCache: () => characterCache?.summary() ?? { count: 0, updatedAt: null, characters: [] },
     getEffectiveSettings: () => ({ ...effectiveAccount }),
   });
   try {
@@ -2383,28 +2386,33 @@ app.whenReady().then(async () => {
     getSession: getAuthSession,
     onLog: log,
   });
+  characterCache = new CharacterCache(path.join(app.getPath('userData'), 'character-cache.json'));
   characterScans = new CharacterScanJobs({
-    scan: (options) => scanCharacters(client, options),
+    scan: (options) => scanCharacters(client, { ...options, cache: characterCache }),
     onFinish: (job) => {
       if (job.status === 'done') {
         const result = job.result ?? {};
         const found = Number(result.found) || 0;
         const read = Number(result.read) || 0;
         const failed = Number(result.failed) || 0;
+        const skipped = Number(result.skipped) || 0;
+        const mode = result.mode === 'quick' ? 'Quick' : 'Full';
         const sourceCounts = Object.values(result.sources ?? {})
           .map((source) => `${source.label ?? 'Source'}: ${Number(source.found) || 0}`)
           .join(', ');
-        log('info', `Character scan finished: found ${found}, read ${read}, could not read ${failed}.`);
+        log('info', `Character scan finished (${mode.toLowerCase()}): found ${found}, read ${read}, could not read ${failed}, skipped ${skipped}.`);
         consoleStore?.add({
           kind: 'characters',
           tone: failed > 0 ? 'warn' : 'ok',
           title: 'JanitorAI characters scanned',
           details: [
+            { label: 'Mode', value: `${mode} scan` },
             { label: 'Found', value: String(found) },
             { label: 'Read', value: String(read) },
             { label: 'Could not read', value: String(failed) },
+            { label: 'Previously synced skipped', value: String(skipped) },
             ...(sourceCounts ? [{ label: 'Sources', value: sourceCounts }] : []),
-            { label: 'Source', value: 'Sync characters in JaniTavern Extra' },
+            { label: 'Source', value: 'Character Management in JaniTavern Extra' },
           ],
         });
       } else {
@@ -2414,7 +2422,7 @@ app.whenReady().then(async () => {
           kind: 'error',
           title: 'Character scan failed',
           error: message,
-          details: [{ label: 'Source', value: 'Sync characters in JaniTavern Extra' }],
+          details: [{ label: 'Source', value: 'Character Management in JaniTavern Extra' }],
         });
       }
     },

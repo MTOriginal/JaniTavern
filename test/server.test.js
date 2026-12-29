@@ -2712,7 +2712,7 @@ test('starts and polls a character scan through /jani/characters/scan', async ()
   const server = createOpenAiServer({
     bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
     getSettings: () => ({ apiKey: '', syncGenerationSettings: false }),
-    startCharacterScan: () => jobs.start(),
+    startCharacterScan: (options) => jobs.start(options),
     getCharacterScan: (jobId) => jobs.get(jobId),
     onLog: (level, message) => logs.push({ level, message }),
     onConsole: (entry) => consoleEntries.push(entry),
@@ -2720,24 +2720,41 @@ test('starts and polls a character scan through /jani/characters/scan', async ()
   await listenForTest(server);
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
-    let res = await fetch(`${base}/jani/characters/scan`, { method: 'POST' });
+    let res = await fetch(`${base}/jani/characters/scan`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'quick' }),
+    });
     assert.equal(res.status, 202);
     const started = await res.json();
     assert.equal(started.ok, true);
     assert.equal(started.jobId, 'scan-job-1');
     assert.equal(started.status, 'running');
     assert.equal(started.reused, false);
-    assert.ok(logs.some((entry) => entry.level === 'info' && /Started a JanitorAI character scan/.test(entry.message)));
-    assert.equal(consoleEntries.find((entry) => entry.kind === 'characters').title, 'Character scan started');
+    assert.equal(started.progress.message, 'Starting quick character scan...');
+    assert.ok(logs.some((entry) => entry.level === 'info' && /Started a JanitorAI character quick scan/.test(entry.message)));
+    assert.equal(consoleEntries.find((entry) => entry.kind === 'characters').title, 'Quick character scan started');
 
     await new Promise((resolve) => setImmediate(resolve));
-    res = await fetch(`${base}/jani/characters/scan`, { method: 'POST' });
+    res = await fetch(`${base}/jani/characters/scan`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'full' }),
+    });
     assert.equal(res.status, 202);
     const reused = await res.json();
     assert.equal(reused.jobId, 'scan-job-1');
     assert.equal(reused.reused, true);
     assert.equal(scanCalls, 1);
     assert.equal(consoleEntries.filter((entry) => entry.kind === 'characters').length, 1);
+
+    res = await fetch(`${base}/jani/characters/scan`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'invalid' }),
+    });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_SCAN_MODE');
 
     res = await fetch(`${base}/jani/characters/scan/scan-job-1`);
     assert.equal(res.status, 200);
@@ -2789,6 +2806,34 @@ test('reports /jani/characters/scan as unavailable when no scanner is configured
     assert.equal(poll.status, 503);
     assert.equal((await poll.json()).error.code, 'CHARACTER_SCAN_UNAVAILABLE');
   });
+});
+
+test('serves the persistent character sync cache through /jani/characters/cache', async () => {
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false }),
+    getCharacterCache: () => ({
+      count: 1,
+      updatedAt: '2026-12-29T00:00:00.000Z',
+      characters: [{ id: 'c1', name: 'Mira', creatorName: 'Tester' }],
+    }),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const res = await fetch(`${base}/jani/characters/cache`);
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.count, 1);
+    assert.deepEqual(payload.characters, [{ id: 'c1', name: 'Mira', creatorName: 'Tester' }]);
+
+    const wrongMethod = await fetch(`${base}/jani/characters/cache`, { method: 'POST' });
+    assert.equal(wrongMethod.status, 405);
+    assert.equal((await wrongMethod.json()).error.code, 'method_not_allowed');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test('protects character scan endpoints from LAN without the API key', async () => {

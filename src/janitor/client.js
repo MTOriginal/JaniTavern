@@ -142,11 +142,13 @@ export class JanitorClient {
     return this.request('GET', '/favorites/myfavorites');
   }
 
-  async getChatCharacters({ page, pageSize } = {}) {
+  async getChatCharacters({ page, pageSize, sortBy = 'latest', includePublishedCount = true } = {}) {
     const query = {};
     if (page != null) query.page = page;
     if (pageSize != null) query.pageSize = pageSize;
-    return this.request('GET', '/chats/character-chats/mine', {
+    if (sortBy) query.sortBy = sortBy;
+    if (includePublishedCount) query.includePublishedCount = true;
+    return this.request('GET', '/chats/character-chats', {
       query: Object.keys(query).length ? query : undefined,
     });
   }

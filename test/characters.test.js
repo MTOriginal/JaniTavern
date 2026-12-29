@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { JanitorClient, JanitorError } from '../src/janitor/client.js';
 import { CharacterScanJobs, characterImageUrl, htmlToText, scanCharacters } from '../src/janitor/characters.js';
+import { CharacterCache } from '../src/janitor/character-cache.js';
 
 test('JanitorClient character endpoints use the right HAMPTER paths and auth', async () => {
   const calls = [];
@@ -24,8 +28,8 @@ test('JanitorClient character endpoints use the right HAMPTER paths and auth', a
     [
       'GET https://janitorai.com/hampter/characters/v2/mine?page=2',
       'GET https://janitorai.com/hampter/favorites/myfavorites',
-      'GET https://janitorai.com/hampter/chats/character-chats/mine',
-      'GET https://janitorai.com/hampter/chats/character-chats/mine?page=2&pageSize=30',
+      'GET https://janitorai.com/hampter/chats/character-chats?sortBy=latest&includePublishedCount=true',
+      'GET https://janitorai.com/hampter/chats/character-chats?page=2&pageSize=30&sortBy=latest&includePublishedCount=true',
       'GET https://janitorai.com/hampter/characters/char%2Fwith%20space',
     ],
   );
@@ -561,6 +565,221 @@ test('CharacterScanJobs tracks progress, reuses a running scan, and expires fini
   assert.equal(jobs.get('job-1').status, 'done');
   now += 1;
   assert.equal(jobs.get('job-1'), null);
+});
+
+test('scanCharacters marks hidden non-owned definitions without hiding owned or shared definitions', async () => {
+  const details = {
+    owned: {
+      id: 'owned',
+      name: 'Owned',
+      avatar: 'owned.webp',
+      description: 'Owned bio',
+      personality: 'Owned persona',
+      showdefinition: false,
+      showDefinitionOverride: true,
+    },
+    visible: {
+      id: 'visible',
+      name: 'Visible',
+      avatar: 'visible.webp',
+      description: 'Visible bio',
+      personality: 'Visible persona',
+      showdefinition: true,
+      showDefinitionOverride: false,
+    },
+    hidden: {
+      id: 'hidden',
+      name: 'Hidden',
+      avatar: 'hidden.webp',
+      description: 'Hidden bio',
+      personality: '',
+      first_messages: [null],
+      showdefinition: false,
+      showDefinitionOverride: false,
+    },
+    override: {
+      id: 'override',
+      name: 'Override',
+      avatar: 'override.webp',
+      description: 'Override bio',
+      personality: 'Override persona',
+      showdefinition: false,
+      showDefinitionOverride: true,
+    },
+  };
+  const client = {
+    async listOwnedCharacters() {
+      return { data: [{ id: 'owned', name: 'Owned', avatar: 'owned.webp', description: 'Owned bio' }], size: 30, total: 1 };
+    },
+    async getFavoriteCharacters() {
+      return { favorite_character_ids: ['visible', 'override'] };
+    },
+    async getChatCharacters() {
+      return { characters: [{ character_id: 'hidden', name: 'Hidden', avatar: 'hidden.webp' }], totalCharacters: 1, hasMore: false };
+    },
+    async getCharacter(id) {
+      return details[id];
+    },
+  };
+  const result = await scanCharacters(client);
+  const byId = Object.fromEntries(result.characters.map((character) => [character.id, character]));
+  assert.equal(byId.owned.definitionHidden, false);
+  assert.equal(byId.visible.definitionHidden, false);
+  assert.equal(byId.override.definitionHidden, false);
+  assert.equal(byId.hidden.definitionHidden, true);
+  assert.equal(byId.hidden.personality, '');
+  assert.equal(byId.hidden.firstMessage, '');
+  assert.equal(byId.hidden.description, 'Hidden bio');
+});
+
+test('CharacterCache persists synced characters to disk', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'janitavern-cache-'));
+  try {
+    const file = path.join(dir, 'character-cache.json');
+    let tick = 0;
+    const cache = new CharacterCache(file, { now: () => `2026-12-29T00:00:0${tick += 1}.000Z` });
+    assert.equal(cache.count, 0);
+    assert.equal(cache.has('c1'), false);
+    assert.equal(cache.setMany([]), false);
+    assert.equal(
+      cache.setMany([
+        { id: 'c1', name: 'Mira', avatar: 'mira.webp', creatorName: 'Tester', description: 'Bio' },
+        { id: 'c2', name: 'Nova', avatar: 'nova.webp' },
+        { name: 'No id' },
+      ]),
+      true,
+    );
+    assert.equal(cache.count, 2);
+    assert.equal(cache.has('c1'), true);
+    assert.equal(cache.get('c2').name, 'Nova');
+    assert.equal(cache.get('c2').syncedAt, '2026-12-29T00:00:01.000Z');
+    assert.equal(cache.updatedAt, '2026-12-29T00:00:01.000Z');
+
+    const reloaded = new CharacterCache(file, { now: () => '2026-12-29T00:00:04.000Z' });
+    assert.equal(reloaded.count, 2);
+    assert.equal(reloaded.get('c1').creatorName, 'Tester');
+    assert.equal(reloaded.get('c1').description, undefined);
+    assert.equal(reloaded.get('c1').syncedAt, '2026-12-29T00:00:01.000Z');
+    assert.deepEqual(reloaded.summary().characters.map((item) => item.id).sort(), ['c1', 'c2']);
+    assert.equal(/description|Bio/.test(fs.readFileSync(file, 'utf8')), false);
+
+    reloaded.setMany([{ id: 'c1', name: 'Mira Updated', avatar: 'mira.webp' }]);
+    assert.equal(reloaded.get('c1').name, 'Mira Updated');
+    assert.equal(reloaded.get('c1').syncedAt, '2026-12-29T00:00:01.000Z');
+    assert.equal(reloaded.get('c1').lastSyncedAt, '2026-12-29T00:00:04.000Z');
+
+    fs.writeFileSync(file, '{broken json');
+    const recovered = new CharacterCache(file);
+    assert.equal(recovered.count, 0);
+    assert.deepEqual(recovered.summary(), { count: 0, updatedAt: null, characters: [] });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('quick scans skip cached characters and only full scans refresh previously synced ones', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'janitavern-quick-'));
+  try {
+    const cache = new CharacterCache(path.join(dir, 'character-cache.json'));
+    const detailCalls = [];
+    let favoriteIds = ['c'];
+    const entries = {
+      a: { id: 'a', name: 'Alice', avatar: 'a.webp', description: 'A', personality: 'PA', showdefinition: true },
+      b: { id: 'b', name: 'Bob', avatar: 'b.webp', description: 'B', personality: 'PB', showdefinition: true },
+      c: { id: 'c', name: 'Cara', avatar: 'c.webp', description: 'C', personality: 'PC', showdefinition: true },
+      d: { id: 'd', name: 'Dana', avatar: 'd.webp', description: 'D', personality: 'PD', showdefinition: true },
+      e: { id: 'e', name: 'Evan', avatar: 'e.webp', description: 'E', personality: 'PE', showdefinition: true },
+    };
+    const client = {
+      async listOwnedCharacters() {
+        return {
+          data: [
+            { id: 'a', name: 'Alice', avatar: 'a.webp', description: 'A' },
+            { id: 'b', name: 'Bob', avatar: 'b.webp', description: 'B' },
+          ],
+          size: 2,
+          total: 2,
+        };
+      },
+      async getFavoriteCharacters() {
+        return { favorite_character_ids: favoriteIds };
+      },
+      async getChatCharacters() {
+        return { characters: [{ character_id: 'd', name: 'Dana', avatar: 'd.webp' }], totalCharacters: 1, hasMore: false };
+      },
+      async getCharacter(id) {
+        detailCalls.push(id);
+        return entries[id];
+      },
+    };
+
+    const progress = [];
+    const full = await scanCharacters(client, { cache, onProgress: (patch) => progress.push(patch) });
+    assert.equal(full.mode, 'full');
+    assert.equal(full.discovered, 4);
+    assert.equal(full.skipped, 0);
+    assert.equal(full.found, 4);
+    assert.equal(full.read, 4);
+    assert.equal(full.cacheSize, 4);
+    assert.deepEqual(detailCalls, ['a', 'b', 'c', 'd']);
+    assert.equal(cache.count, 4);
+
+    detailCalls.length = 0;
+    const quickProgress = [];
+    const quickEmpty = await scanCharacters(client, {
+      mode: 'quick',
+      cache,
+      onProgress: (patch) => quickProgress.push(patch),
+    });
+    assert.equal(quickEmpty.mode, 'quick');
+    assert.equal(quickEmpty.discovered, 4);
+    assert.equal(quickEmpty.skipped, 4);
+    assert.equal(quickEmpty.found, 0);
+    assert.equal(quickEmpty.read, 0);
+    assert.equal(quickEmpty.characters.length, 0);
+    assert.equal(quickEmpty.cacheSize, 4);
+    assert.deepEqual(detailCalls, []);
+    assert.ok(quickProgress.some((patch) => patch.skipped === 4 && /previously synced skipped/.test(patch.message || '')));
+
+    favoriteIds = ['c', 'e'];
+    detailCalls.length = 0;
+    const quickNew = await scanCharacters(client, { mode: 'quick', cache });
+    assert.equal(quickNew.discovered, 5);
+    assert.equal(quickNew.skipped, 4);
+    assert.equal(quickNew.found, 1);
+    assert.equal(quickNew.read, 1);
+    assert.deepEqual(quickNew.characters.map((item) => item.id), ['e']);
+    assert.deepEqual(detailCalls, ['e']);
+    assert.equal(cache.count, 5);
+    assert.equal(cache.has('e'), true);
+
+    detailCalls.length = 0;
+    const fullAgain = await scanCharacters(client, { mode: 'full', cache });
+    assert.equal(fullAgain.mode, 'full');
+    assert.equal(fullAgain.discovered, 5);
+    assert.equal(fullAgain.skipped, 0);
+    assert.equal(fullAgain.found, 5);
+    assert.deepEqual(detailCalls, ['a', 'b', 'c', 'e', 'd']);
+    assert.equal(cache.count, 5);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CharacterScanJobs passes scan options through to the scanner', async () => {
+  let received = null;
+  const jobs = new CharacterScanJobs({
+    scan: async (options) => {
+      received = options;
+      return { found: 0, read: 0, failed: 0, characters: [], failures: [], sources: {} };
+    },
+    createId: () => 'job-options',
+  });
+  const started = jobs.start({ mode: 'quick' });
+  assert.equal(started.progress.message, 'Starting quick character scan...');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(received.mode, 'quick');
+  assert.equal(typeof received.onProgress, 'function');
 });
 
 test('CharacterScanJobs records scan failures as job errors', async () => {

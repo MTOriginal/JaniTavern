@@ -372,6 +372,7 @@ export function createOpenAiServer({
   exportCurrentChat = null,
   startCharacterScan = null,
   getCharacterScan = null,
+  getCharacterCache = null,
   getEffectiveSettings = null,
 }) {
   const openChatState = { regenerateArmedAt: 0, continueArmedAt: 0 };
@@ -883,23 +884,43 @@ export function createOpenAiServer({
           return;
         }
         if (typeof startCharacterScan !== 'function') {
-          sendApiError(res, 503, 'Character scanning is not available. Restart JaniTavern before using Sync characters.', {
+          sendApiError(res, 503, 'Character scanning is not available. Restart JaniTavern before using Chat Management.', {
             code: 'CHARACTER_SCAN_UNAVAILABLE',
           });
           return;
         }
+        let body;
         try {
-          const job = startCharacterScan();
+          body = await readJsonBody(req);
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+          return;
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendApiError(res, 400, 'Request body must be a JSON object.', { code: 'INVALID_SCAN_OPTIONS' });
+          return;
+        }
+        if (body.mode !== undefined && body.mode !== 'full' && body.mode !== 'quick') {
+          sendApiError(res, 400, 'Character scan mode must be "full" or "quick".', { code: 'INVALID_SCAN_MODE' });
+          return;
+        }
+        const mode = body.mode === 'quick' ? 'quick' : 'full';
+        try {
+          const job = startCharacterScan({ mode });
           if (!job || !job.jobId) {
             throw new Error('Character scan did not start.');
           }
           if (!job.reused) {
-            onLog('info', 'Started a JanitorAI character scan from SillyTavern.');
+            onLog('info', `Started a JanitorAI character ${mode} scan from SillyTavern.`);
             onConsole({
               kind: 'characters',
               tone: 'ok',
-              title: 'Character scan started',
-              details: [{ label: 'Source', value: 'Sync characters in JaniTavern Extra' }],
+              title: mode === 'quick' ? 'Quick character scan started' : 'Full character scan started',
+              details: [
+                { label: 'Mode', value: mode === 'quick' ? 'Quick scan (skip previously synced)' : 'Full scan' },
+                { label: 'Source', value: 'Character Management in JaniTavern Extra' },
+              ],
             });
           }
           sendJson(res, 202, { ok: true, ...job });
@@ -907,6 +928,33 @@ export function createOpenAiServer({
           const payload = publicErrorPayload(err);
           onLog('error', `Character scan failed to start: ${payload.message}`);
           onConsole({ kind: 'error', title: 'Character scan failed to start', error: payload.message });
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+        }
+        return;
+      }
+
+      if (url.pathname === '/jani/characters/cache') {
+        const denied = checkExtensionAccess(req, getSettings());
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'GET') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/characters/cache.`, {
+            code: 'method_not_allowed',
+          });
+          return;
+        }
+        if (typeof getCharacterCache !== 'function') {
+          sendApiError(res, 503, 'The character sync cache is not available. Restart JaniTavern.', {
+            code: 'CHARACTER_CACHE_UNAVAILABLE',
+          });
+          return;
+        }
+        try {
+          sendJson(res, 200, { ok: true, ...(getCharacterCache() || {}) });
+        } catch (err) {
+          const payload = publicErrorPayload(err);
           sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
         }
         return;
@@ -926,7 +974,7 @@ export function createOpenAiServer({
           return;
         }
         if (typeof getCharacterScan !== 'function') {
-          sendApiError(res, 503, 'Character scanning is not available. Restart JaniTavern before using Sync characters.', {
+          sendApiError(res, 503, 'Character scanning is not available. Restart JaniTavern before using Chat Management.', {
             code: 'CHARACTER_SCAN_UNAVAILABLE',
           });
           return;
@@ -939,7 +987,7 @@ export function createOpenAiServer({
         }
         const job = getCharacterScan(jobId);
         if (!job) {
-          sendApiError(res, 404, 'That character scan is no longer available. Run Sync characters again.', {
+          sendApiError(res, 404, 'That character scan is no longer available. Run Full scan or Quick scan again.', {
             code: 'CHARACTER_SCAN_NOT_FOUND',
           });
           return;
