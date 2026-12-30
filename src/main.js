@@ -1064,10 +1064,15 @@ function pageChatCancelScript() {
   })()`;
 }
 
-function pageEditScript(text) {
+function pageEditScript(text, { originalText = null, swipeId = null } = {}) {
   const editedText = JSON.stringify(text);
+  const preferred = JSON.stringify({
+    originalText: typeof originalText === 'string' ? originalText : null,
+    swipeId: Number.isInteger(swipeId) ? swipeId : null,
+  });
   return `(async () => {
     const text = ${editedText};
+    const preferred = ${preferred};
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const visible = (el) => !!el && el.getClientRects().length > 0;
     const findButton = (label) => [...document.querySelectorAll('button')].find((b) => visible(b) && (b.innerText || '').trim() === label);
@@ -1100,14 +1105,114 @@ function pageEditScript(text) {
     const group = Array.isArray(lastEntry) ? lastEntry : lastEntry ? [lastEntry] : [];
     const rawIndex = messagesStore?.lastMessageIndex;
     const activeIndex = Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex < group.length ? rawIndex : 0;
-    let target = group[activeIndex];
-    if (!target || !target.is_bot) {
-      target = group.find((message) => message && message.is_bot && message.is_main !== false)
-        || group.find((message) => message && message.is_bot)
-        || null;
+    const normalizeText = (value) => String(value ?? '')
+      .normalize('NFKC')
+      .replace(/\\r\\n?/g, '\\n')
+      .replace(/[\\u200B-\\u200D\\uFEFF]/g, '')
+      .replace(/\\s+/g, ' ')
+      .trim();
+    const preferredOriginal = typeof preferred.originalText === 'string' && preferred.originalText.length > 0
+      ? preferred.originalText
+      : null;
+    let targetIndex = -1;
+    if (preferredOriginal !== null) {
+      const activeMessage = group[activeIndex];
+      const activeText = activeMessage?.is_bot && typeof activeMessage.message === 'string' ? activeMessage.message : null;
+      if (activeText === preferredOriginal) {
+        targetIndex = activeIndex;
+      } else {
+        targetIndex = group.findIndex(
+          (message) => message && message.is_bot && typeof message.message === 'string' && message.message === preferredOriginal,
+        );
+      }
+      if (targetIndex < 0) {
+        const wanted = normalizeText(preferredOriginal);
+        if (activeText !== null && normalizeText(activeText) === wanted) {
+          targetIndex = activeIndex;
+        } else {
+          targetIndex = group.findIndex(
+            (message) => message && message.is_bot && typeof message.message === 'string' && normalizeText(message.message) === wanted,
+          );
+        }
+      }
+      if (targetIndex < 0) {
+        return { ok: false, code: 'SWIPE_NOT_FOUND', message: 'Could not find the JanitorAI reply alternative that matches this SillyTavern swipe. Sync the swipes or edit a swipe that exists in JanitorAI.' };
+      }
+    } else if (
+      Number.isInteger(preferred.swipeId) &&
+      preferred.swipeId >= 0 &&
+      preferred.swipeId < group.length &&
+      group[preferred.swipeId]?.is_bot
+    ) {
+      targetIndex = preferred.swipeId;
+    } else {
+      const activeTarget = group[activeIndex];
+      if (activeTarget && activeTarget.is_bot) {
+        targetIndex = group.indexOf(activeTarget);
+      }
+      if (targetIndex < 0) {
+        targetIndex = group.findIndex((message) => message && message.is_bot && message.is_main !== false);
+      }
+      if (targetIndex < 0) {
+        targetIndex = group.findIndex((message) => message && message.is_bot);
+      }
     }
+    let target = targetIndex >= 0 ? group[targetIndex] : null;
     if (!target || typeof target.message !== 'string') {
       return { ok: false, code: 'NO_MESSAGE', message: 'There is no JanitorAI reply in the latest message to edit.' };
+    }
+    if (targetIndex !== activeIndex) {
+      const classesOf = (button) => [button, button?.parentElement, button?.parentElement?.parentElement]
+        .map((el) => String(el?.className || ''));
+      const hasToken = (button, token) => {
+        const pattern = token === 'left' ? /(^|[_\\s-])left([_\\s-]|$)/ : /(^|[_\\s-])right([_\\s-]|$)/;
+        return classesOf(button).some((name) => pattern.test(name));
+      };
+      const arrowLabel = (button) => String((button?.getAttribute('aria-label') || '') + ' ' + (button?.getAttribute('title') || '')).trim();
+      const pickArrow = (buttons, direction) => direction === 'left'
+        ? buttons.find((candidate) => hasToken(candidate, 'left') || (!hasToken(candidate, 'right') && /prev/i.test(arrowLabel(candidate))))
+          || buttons.find((candidate) => /prev/i.test(arrowLabel(candidate)))
+          || buttons.find((candidate) => !hasToken(candidate, 'right'))
+        : buttons.find((candidate) => hasToken(candidate, 'right'))
+          || buttons.find((candidate) => /next/i.test(arrowLabel(candidate)));
+      const isDisabledArrow = (button) => !button || button.disabled || button.getAttribute('aria-disabled') === 'true';
+      const readArrows = () => {
+        const wrappersNow = [...document.querySelectorAll('[class*="messageDisplayWrapper"]')].filter(visible);
+        const lastWrapper = wrappersNow.at(-1) || null;
+        const wrapperContainers = lastWrapper
+          ? [...lastWrapper.querySelectorAll('[class*="botChoicesContainer"]')].filter(visible)
+          : [];
+        const container = wrapperContainers.at(-1)
+          || [...document.querySelectorAll('[class*="botChoicesContainer"]')].filter(visible).at(-1)
+          || null;
+        return container ? [...container.querySelectorAll('button[class*="botChoiceButton"]')].filter(visible) : [];
+      };
+      const readIndex = (fallback) => {
+        const raw = messagesStore?.lastMessageIndex;
+        return Number.isInteger(raw) && raw >= 0 && raw < group.length ? raw : fallback;
+      };
+      let current = activeIndex;
+      for (let step = 0; step < group.length * 3 + 4; step += 1) {
+        current = readIndex(current);
+        if (current === targetIndex) break;
+        const direction = targetIndex > current ? 'right' : 'left';
+        const arrow = pickArrow(readArrows(), direction);
+        if (isDisabledArrow(arrow)) break;
+        arrow.click();
+        for (let wait = 0; wait < 40; wait += 1) {
+          await sleep(50);
+          const next = readIndex(current);
+          if (next !== current) {
+            current = next;
+            break;
+          }
+        }
+      }
+      if (current !== targetIndex) {
+        return { ok: false, code: 'SWIPE_NAVIGATION_FAILED', message: 'JanitorAI did not switch to the reply alternative being edited. Wait for the chat to load, then try again.' };
+      }
+      await sleep(100);
+      target = group[targetIndex] || target;
     }
     if (typeof messagesStore?.canEditMessage === 'function' && !messagesStore.canEditMessage(target)) {
       return { ok: false, code: 'NOT_EDITABLE', message: 'JanitorAI cannot edit the latest reply in this chat right now.' };
@@ -1215,6 +1320,7 @@ function pageEditScript(text) {
       ok: true,
       chatId: chatIdString,
       messageId: target.id ?? null,
+      alternativeIndex: targetIndex,
       method,
       changed: finalText !== previousText,
       text: finalText,
@@ -1412,6 +1518,65 @@ function pageSwipeNavigationScript(direction) {
       chatId: chatId == null ? null : String(chatId),
     };
   })()`;
+}
+
+function pageActiveSwipeScript() {
+  return `(() => {
+    try {
+      ${findReactStoreScript()}
+      const stores = findStores();
+      const chatStore = stores.chatStore;
+      if (!chatStore || !chatStore.isChatReady || chatStore.chatInfo?.chat?.id == null) return { ok: false };
+      const messagesStore = chatStore.messagesStore ?? null;
+      const messages = Array.isArray(messagesStore?.messages) ? messagesStore.messages : [];
+      const lastEntry = messages.at(-1);
+      const group = Array.isArray(lastEntry) ? lastEntry : lastEntry ? [lastEntry] : [];
+      const rawIndex = messagesStore?.lastMessageIndex;
+      const activeIndex = Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex < group.length ? rawIndex : null;
+      const activeId = activeIndex != null && group[activeIndex]?.id != null ? group[activeIndex].id : null;
+      const firstMessages = Array.isArray(chatStore.chatInfo?.character?.first_messages)
+        ? chatStore.chatInfo.character.first_messages.filter((item) => typeof item === 'string' && item.trim())
+        : [];
+      let greetingIndex = null;
+      if (messages.length === 1 && firstMessages.length > 1) {
+        const first = messages[0];
+        const text = !Array.isArray(first) && first?.is_bot && typeof first.message === 'string' ? first.message : null;
+        if (text !== null) {
+          const byText = firstMessages.indexOf(text);
+          if (byText >= 0) greetingIndex = byText;
+        }
+        if (greetingIndex === null) {
+          const selected = Number(messagesStore?.selectedFirstMessageIndex);
+          if (Number.isInteger(selected) && selected >= 0 && selected < firstMessages.length) greetingIndex = selected;
+        }
+      }
+      return {
+        ok: true,
+        chatId: String(chatStore.chatInfo.chat.id),
+        activeIndex,
+        activeId,
+        greetingIndex,
+      };
+    } catch {
+      return { ok: false };
+    }
+  })()`;
+}
+
+async function readOpenChatSwipeState(expectedChatId = null) {
+  const contents = findHelperContents();
+  if (!contents) return null;
+  const result = await contents.executeJavaScript(pageActiveSwipeScript(), false).catch(() => null);
+  if (!result?.ok) return null;
+  if (expectedChatId != null && result.chatId != null && String(result.chatId) !== String(expectedChatId)) {
+    return null;
+  }
+  return {
+    chatId: result.chatId == null ? null : String(result.chatId),
+    activeIndex: Number.isInteger(result.activeIndex) ? result.activeIndex : null,
+    activeId: result.activeId ?? null,
+    greetingIndex: Number.isInteger(result.greetingIndex) ? result.greetingIndex : null,
+  };
 }
 
 function pageChatGeneration(status) {
@@ -1688,7 +1853,7 @@ async function runPageChat({ prompt, signal, onDelta, regenerate = false, contin
   }
 }
 
-async function runPageEdit({ text, signal } = {}) {
+async function runPageEdit({ text, originalText = null, swipeId = null, signal } = {}) {
   const editedText = typeof text === 'string' ? text : '';
   if (!editedText.trim()) throw new BridgeError('Provide edited message text.', { code: 'EMPTY_EDIT', status: 400 });
   if (signal?.aborted) {
@@ -1711,14 +1876,14 @@ async function runPageEdit({ text, signal } = {}) {
   }
   const startedAt = Date.now();
   const result = await contents
-    .executeJavaScript(pageEditScript(editedText), false)
+    .executeJavaScript(pageEditScript(editedText, { originalText, swipeId }), false)
     .catch((err) => ({ ok: false, code: 'PAGE_SCRIPT_ERROR', message: `Could not control the JanitorAI page: ${err.message}` }));
   if (!result?.ok) {
     throw new BridgeError(
       result?.message || 'Could not edit the latest reply in the open JanitorAI chat.',
       {
         code: result?.code ?? 'PAGE_EDIT_FAILED',
-        status: ['BUSY', 'EDITOR_OPEN', 'NOT_EDITABLE', 'NO_MESSAGE'].includes(result?.code) ? 409 : 502,
+        status: ['BUSY', 'EDITOR_OPEN', 'NOT_EDITABLE', 'NO_MESSAGE', 'SWIPE_NOT_FOUND', 'SWIPE_NAVIGATION_FAILED'].includes(result?.code) ? 409 : 502,
       },
     );
   }
@@ -1727,6 +1892,7 @@ async function runPageEdit({ text, signal } = {}) {
     changed: result.changed === true,
     chatId: result.chatId ?? null,
     messageId: result.messageId ?? null,
+    alternativeIndex: Number.isInteger(result.alternativeIndex) ? result.alternativeIndex : null,
     durationMs: Date.now() - startedAt,
   };
 }
@@ -2102,7 +2268,8 @@ async function exportCurrentJanitorChat() {
   if (!view?.chat) {
     throw new BridgeError('JanitorAI did not return the current chat.', { code: 'CHAT_NOT_FOUND', status: 404 });
   }
-  return buildChatExport(view, { chatId });
+  const activeSwipe = await readOpenChatSwipeState(chatId);
+  return buildChatExport(view, { chatId, activeSwipe });
 }
 
 function normalizeJanitorChatListEntry(raw, fallbackCharacterId = null) {
@@ -2142,6 +2309,7 @@ async function getJanitorChatTranscript({ chatId } = {}) {
   if (!view?.chat) {
     throw new BridgeError('JanitorAI did not return that chat.', { code: 'CHAT_NOT_FOUND', status: 404 });
   }
+  const activeSwipe = await readOpenChatSwipeState(resolvedId);
   const chat = view.chat;
   const characterId = chat.character_id ?? view.character?.id ?? target?.characterId ?? null;
   return {
@@ -2151,7 +2319,7 @@ async function getJanitorChatTranscript({ chatId } = {}) {
     summary: typeof chat.summary === 'string' ? chat.summary : '',
     isPublic: Boolean(chat.is_public),
     updatedAt: typeof chat.updated_at === 'string' ? chat.updated_at : null,
-    messages: collectTranscriptMessages(view),
+    messages: collectTranscriptMessages(view, { activeSwipe }),
   };
 }
 

@@ -73,6 +73,15 @@ function messageCreatedAt(message) {
   return null;
 }
 
+function normalizeMessageText(value) {
+  return String(value ?? '')
+    .normalize('NFKC')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Mirrors JanitorAI's message grouping: trailing bot messages are collected into
  * one or more oldest-first arrays, split at continuation markers.
@@ -101,45 +110,60 @@ function groupTrailingBotMessages(messages) {
   return t;
 }
 
-function pickGroupedMessage(entry) {
-  // Mirrors JanitorAI's Ar helper: prefer the selected real message, else the first real one.
-  const real = entry.filter((message) => message?.id > 0);
-  const pool = real.length > 0 ? real : entry;
-  return pool.find((message) => message?.is_main) ?? pool[0] ?? null;
+function pickGroupPrimaryIndex(messages, { isLastGroup, activeSwipe }) {
+  const realIndexes = messages
+    .map((message, index) => (message?.id > 0 ? index : -1))
+    .filter((index) => index >= 0);
+  const poolIndexes = realIndexes.length > 0 ? realIndexes : messages.map((_, index) => index);
+  const activeId = activeSwipe?.activeId;
+  if (activeId != null) {
+    const byId = messages.findIndex((message) => message?.id != null && String(message.id) === String(activeId));
+    if (byId >= 0) return byId;
+  }
+  if (
+    isLastGroup &&
+    Number.isInteger(activeSwipe?.activeIndex) &&
+    activeSwipe.activeIndex >= 0 &&
+    activeSwipe.activeIndex < messages.length
+  ) {
+    return activeSwipe.activeIndex;
+  }
+  const main = poolIndexes.find((index) => messages[index]?.is_main);
+  if (main !== undefined) return main;
+  // JanitorAI leaves is_main unset on the newest swipe group; the newest alternative is active.
+  return poolIndexes.at(-1) ?? 0;
 }
 
-function selectDisplayedMessages(grouped) {
-  const displayed = [];
-  for (let index = 0; index < grouped.length; index += 1) {
-    const entry = grouped[index];
-    const isLast = index === grouped.length - 1;
-    if (Array.isArray(entry)) {
-      if (isLast) {
-        const chosen = pickGroupedMessage(entry);
-        if (chosen) displayed.push(chosen);
-      } else {
-        const mains = entry.filter((message) => message?.is_main);
-        if (mains.length > 0) {
-          for (const message of mains) displayed.push(message);
-        } else {
-          const chosen = pickGroupedMessage(entry);
-          if (chosen) displayed.push(chosen);
-        }
-      }
-    } else if (entry && (isLast || entry.is_main)) {
-      displayed.push(entry);
-    }
+function greetingSwipes(view, primary, activeSwipe) {
+  const firstMessages = Array.isArray(view?.character?.first_messages)
+    ? view.character.first_messages.filter((item) => typeof item === 'string' && item.trim())
+    : [];
+  if (firstMessages.length <= 1) return null;
+  const text = messageText(primary);
+  let active = firstMessages.indexOf(text);
+  if (active < 0) {
+    const normalized = normalizeMessageText(text);
+    active = firstMessages.findIndex((item) => normalizeMessageText(item) === normalized);
   }
-  return displayed;
+  if (active < 0) return null;
+  const selected = Number.isInteger(activeSwipe?.greetingIndex) ? activeSwipe.greetingIndex : -1;
+  if (
+    selected >= 0 &&
+    selected < firstMessages.length &&
+    normalizeMessageText(firstMessages[selected]) === normalizeMessageText(text)
+  ) {
+    active = selected;
+  }
+  return { swipes: firstMessages, swipeId: active };
 }
 
 /**
  * Turns JanitorAI's newest-first chatMessages into chronological transcript entries.
- * Earlier reply alternatives keep only the selected (is_main) entry, while the
- * newest reply group is kept even when its reply is not marked is_main yet.
- * Continuation chunks are folded into the reply they continue.
+ * Every alternative in a trailing reply group is preserved as a swipe; the active
+ * alternative is chosen from the open page when known, otherwise from is_main or
+ * the newest alternative. Continuation chunks are folded into the reply they continue.
  */
-export function collectTranscriptMessages(view) {
+export function collectTranscriptMessages(view, options = {}) {
   const rawMessages = [];
   if (Array.isArray(view?.chatMessages)) {
     for (const message of [...view.chatMessages].reverse()) {
@@ -148,13 +172,26 @@ export function collectTranscriptMessages(view) {
       rawMessages.push(message);
     }
   }
-  const displayedMessages = selectDisplayedMessages(groupTrailingBotMessages(rawMessages));
+  const grouped = groupTrailingBotMessages(rawMessages);
   const personas = personaLookup(view);
   const chatPersona = view?.chat?.persona_id != null ? personas.get(String(view.chat.persona_id)) : null;
   const characterName = view?.character?.name || view?.chat?.character_name || 'Character';
+  const activeSwipe = options?.activeSwipe && typeof options.activeSwipe === 'object' ? options.activeSwipe : null;
   const transcript = [];
 
-  for (const message of displayedMessages) {
+  for (let groupIndex = 0; groupIndex < grouped.length; groupIndex += 1) {
+    const entry = grouped[groupIndex];
+    const isArray = Array.isArray(entry);
+    const isLastGroup = groupIndex === grouped.length - 1;
+    const groupMessages = isArray ? entry : entry ? [entry] : [];
+    const altMessages = groupMessages.filter((message) => message && typeof messageText(message) === 'string');
+    if (altMessages.length === 0) continue;
+    if (!isArray && !isLastGroup && !entry?.is_main) continue;
+
+    const primaryIndex = isArray
+      ? pickGroupPrimaryIndex(altMessages, { isLastGroup, activeSwipe })
+      : 0;
+    const message = altMessages[primaryIndex] ?? altMessages[0];
     const text = messageText(message);
     if (text == null) continue;
 
@@ -166,6 +203,13 @@ export function collectTranscriptMessages(view) {
       const previous = transcript.at(-1);
       if (previous && previous.role === 'assistant') {
         previous.text += text;
+        if (
+          Array.isArray(previous.swipes) &&
+          Number.isInteger(previous.swipeId) &&
+          typeof previous.swipes[previous.swipeId] === 'string'
+        ) {
+          previous.swipes[previous.swipeId] += text;
+        }
         continue;
       }
     }
@@ -179,21 +223,35 @@ export function collectTranscriptMessages(view) {
       (!isBot ? chatPersona?.name : null) ??
       null;
 
-    transcript.push({
+    const item = {
       role: isBot ? 'assistant' : 'user',
       name: isBot ? characterName : userName || 'User',
       text,
       id: message.id ?? null,
       personaId: personaId != null ? String(personaId) : null,
       createdAt: messageCreatedAt(message),
-    });
+    };
+    if (isArray && altMessages.length > 1) {
+      item.swipes = altMessages.map((alternative) => messageText(alternative));
+      item.swipeId = primaryIndex;
+      item.swipeIds = altMessages.map((alternative) => alternative.id ?? null);
+    }
+    if (isBot && transcript.length === 0) {
+      const greeting = greetingSwipes(view, message, activeSwipe);
+      if (greeting) {
+        item.swipes = greeting.swipes;
+        item.swipeId = greeting.swipeId;
+        item.swipeIds = greeting.swipes.map((_, index) => (index === greeting.swipeId ? item.id : null));
+      }
+    }
+    transcript.push(item);
   }
 
   return transcript;
 }
 
-export function buildChatHtml(view, { chatId = null, exportedAt = new Date() } = {}) {
-  const transcript = collectTranscriptMessages(view);
+export function buildChatHtml(view, { chatId = null, exportedAt = new Date(), activeSwipe = null } = {}) {
+  const transcript = collectTranscriptMessages(view, { activeSwipe });
   const exportedIso = exportedAt instanceof Date ? exportedAt.toISOString() : String(exportedAt);
   const characterName = view?.character?.name || view?.chat?.character_name || 'Character';
   const resolvedChatId = String(chatId ?? view?.chat?.id ?? '');
@@ -215,6 +273,12 @@ export function buildChatHtml(view, { chatId = null, exportedAt = new Date() } =
         message.id != null ? `data-id="${escapeHtml(message.id)}"` : '',
         message.personaId != null ? `data-persona-id="${escapeHtml(message.personaId)}"` : '',
         message.createdAt ? `data-created-at="${escapeHtml(message.createdAt)}"` : '',
+        Array.isArray(message.swipes) && message.swipes.length > 1
+          ? `data-swipes="${escapeHtml(JSON.stringify(message.swipes))}"`
+          : '',
+        Number.isInteger(message.swipeId) && Array.isArray(message.swipes) && message.swipes.length > 1
+          ? `data-swipe-id="${escapeHtml(message.swipeId)}"`
+          : '',
       ]
         .filter(Boolean)
         .join(' ');
@@ -265,6 +329,14 @@ ${messagesHtml}
 </html>`;
 }
 
+function parseSwipeFields(swipes, swipeId) {
+  if (!Array.isArray(swipes)) return null;
+  const texts = swipes.filter((item) => typeof item === 'string');
+  if (texts.length === 0) return null;
+  const id = Number.isInteger(swipeId) && swipeId >= 0 && swipeId < texts.length ? swipeId : 0;
+  return { swipes: texts, swipeId: id };
+}
+
 export function parseChatHtml(html) {
   const text = String(html ?? '');
   const messages = [];
@@ -275,14 +347,29 @@ export function parseChatHtml(html) {
     const body = match[2];
     const textMatch = MESSAGE_TEXT_PATTERN.exec(body);
     const role = attributes['data-role'] === 'user' ? 'user' : 'assistant';
-    messages.push({
+    const message = {
       role,
       name: attributes['data-name'] ?? (role === 'user' ? 'User' : 'Character'),
       text: decodeHtml(textMatch ? textMatch[1] : ''),
       id: attributes['data-id'] ?? null,
       personaId: attributes['data-persona-id'] ?? null,
       createdAt: attributes['data-created-at'] ?? null,
-    });
+    };
+    if (attributes['data-swipes']) {
+      try {
+        const rawSwipes = JSON.parse(attributes['data-swipes']);
+        const rawSwipeId = attributes['data-swipe-id'];
+        const swipeId = rawSwipeId != null && /^\d+$/.test(rawSwipeId) ? Number(rawSwipeId) : 0;
+        const parsed = parseSwipeFields(rawSwipes, swipeId);
+        if (parsed) {
+          message.swipes = parsed.swipes;
+          message.swipeId = parsed.swipeId;
+        }
+      } catch {
+        // Ignore malformed swipe metadata and keep the visible text.
+      }
+    }
+    messages.push(message);
   }
 
   if (messages.length === 0) {
@@ -293,14 +380,20 @@ export function parseChatHtml(html) {
         if (Array.isArray(data?.messages)) {
           for (const message of data.messages) {
             if (!message || typeof message !== 'object') continue;
-            messages.push({
+            const parsed = {
               role: message.role === 'user' ? 'user' : 'assistant',
               name: message.name ?? (message.role === 'user' ? 'User' : 'Character'),
               text: typeof message.text === 'string' ? message.text : '',
               id: message.id ?? null,
               personaId: message.personaId ?? null,
               createdAt: message.createdAt ?? null,
-            });
+            };
+            const swipeFields = parseSwipeFields(message.swipes, message.swipeId);
+            if (swipeFields) {
+              parsed.swipes = swipeFields.swipes;
+              parsed.swipeId = swipeFields.swipeId;
+            }
+            messages.push(parsed);
           }
         }
       } catch {
@@ -315,14 +408,27 @@ export function parseChatHtml(html) {
 /**
  * Restructures the HTML transcript into the JSON chat shape SillyTavern's
  * /api/chats/import accepts with file_type=json (Agnai-style messages).
+ * Replies with multiple alternatives also carry their swipes and active index.
  */
 export function convertChatHtmlToSillyTavernJson(html) {
   const messages = parseChatHtml(html);
   return {
-    messages: messages.map((message) => ({
-      userId: message.role === 'user' ? 1 : 0,
-      msg: message.text,
-    })),
+    messages: messages.map((message) => {
+      const entry = {
+        userId: message.role === 'user' ? 1 : 0,
+        msg: message.text,
+      };
+      if (Array.isArray(message.swipes) && message.swipes.length > 1) {
+        const swipes = message.swipes.slice();
+        const swipeId = Number.isInteger(message.swipeId) && message.swipeId >= 0 && message.swipeId < swipes.length
+          ? message.swipeId
+          : 0;
+        if (typeof swipes[swipeId] !== 'string') swipes[swipeId] = message.text;
+        entry.swipes = swipes;
+        entry.swipe_id = swipeId;
+      }
+      return entry;
+    }),
   };
 }
 
@@ -336,9 +442,9 @@ export function buildChatFileName(characterName, date = new Date()) {
   return `${safeName} - ${stamp}.json`;
 }
 
-export function buildChatExport(view, { chatId = null, exportedAt = new Date() } = {}) {
+export function buildChatExport(view, { chatId = null, exportedAt = new Date(), activeSwipe = null } = {}) {
   const exportedDate = exportedAt instanceof Date ? exportedAt : new Date(exportedAt);
-  const html = buildChatHtml(view, { chatId, exportedAt: exportedDate });
+  const html = buildChatHtml(view, { chatId, exportedAt: exportedDate, activeSwipe });
   const parsed = parseChatHtml(html);
   const json = convertChatHtmlToSillyTavernJson(html);
   const characterName = view?.character?.name || view?.chat?.character_name || 'Character';

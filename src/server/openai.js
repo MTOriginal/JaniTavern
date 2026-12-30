@@ -723,6 +723,8 @@ export function createOpenAiServer({
           sendApiError(res, 400, 'Provide the edited message text in `text`.', { code: 'EMPTY_EDIT' });
           return;
         }
+        const originalText = typeof body.originalText === 'string' ? body.originalText : null;
+        const swipeId = Number.isInteger(body.swipeId) && body.swipeId >= 0 ? body.swipeId : null;
         if (typeof runPageEdit !== 'function') {
           sendApiError(res, 503, 'Open-chat editing is not available. Restart JaniTavern before editing the open chat.', {
             code: 'PAGE_EDIT_UNAVAILABLE',
@@ -735,7 +737,7 @@ export function createOpenAiServer({
           });
           return;
         }
-        await handleEdit(req, res, { text, runPageEdit, queue, onLog, onConsole });
+        await handleEdit(req, res, { text, originalText, swipeId, runPageEdit, queue, onLog, onConsole });
         return;
       }
 
@@ -1146,14 +1148,17 @@ function isAuthorized(req, apiKey) {
   return supplied === apiKey;
 }
 
-async function handleEdit(req, res, { text, runPageEdit, queue, onLog, onConsole }) {
+async function handleEdit(req, res, { text, originalText = null, swipeId = null, runPageEdit, queue, onLog, onConsole }) {
   const abort = new AbortController();
   res.on('close', () => {
     if (!res.writableEnded) abort.abort();
   });
   const startedAt = Date.now();
   try {
-    const result = await queue.run(() => runPageEdit({ text, signal: abort.signal }), abort.signal);
+    const editArgs = { text, signal: abort.signal };
+    if (typeof originalText === 'string' && originalText.length > 0) editArgs.originalText = originalText;
+    if (Number.isInteger(swipeId)) editArgs.swipeId = swipeId;
+    const result = await queue.run(() => runPageEdit(editArgs), abort.signal);
     if (abort.signal.aborted) return;
     const finalText = typeof result?.text === 'string' ? result.text : text;
     const changed = typeof result?.changed === 'boolean' ? result.changed : finalText !== text;

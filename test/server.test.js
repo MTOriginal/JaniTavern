@@ -1895,6 +1895,41 @@ test('edits the latest open-chat message through /jani/edit', async () => {
   }
 });
 
+test('forwards the SillyTavern swipe context to /jani/edit for the matching alternative', async () => {
+  const editCalls = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false, sendNewChat: false }),
+    runPageEdit: async (args) => {
+      editCalls.push(args);
+      return { text: args.text, changed: true, chatId: 'chat-7', messageId: 12 };
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const edit = (body) => fetch(`${base}/jani/edit`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    let res = await edit({ text: 'Edited swipe', originalText: 'Second reply', swipeId: 1 });
+    assert.equal(res.status, 200);
+    assert.equal(editCalls.length, 1);
+    assert.equal(editCalls[0].text, 'Edited swipe');
+    assert.equal(editCalls[0].originalText, 'Second reply');
+    assert.equal(editCalls[0].swipeId, 1);
+
+    res = await edit({ text: 'Plain edit', originalText: '', swipeId: 'bad' });
+    assert.equal(res.status, 200);
+    assert.equal(editCalls.length, 2);
+    assert.equal(editCalls[1].originalText, undefined);
+    assert.equal(editCalls[1].swipeId, undefined);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('moves between open-chat swipes through /jani/swipe', async () => {
   const navCalls = [];
   const consoleEntries = [];

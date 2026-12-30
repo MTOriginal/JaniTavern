@@ -141,9 +141,79 @@ test('HTML export round-trips message text through parsing and converts to Silly
       { userId: 0, msg: 'Welcome!' },
       { userId: 1, msg: 'Earlier greeting' },
       { userId: 1, msg: 'Hi Mira!\nSecond line.' },
-      { userId: 0, msg: 'Hello <there> & welcome. part two' },
+      {
+        userId: 0,
+        msg: 'Hello <there> & welcome. part two',
+        swipes: ['Hello <there> & welcome. part two', 'Unselected alternative'],
+        swipe_id: 0,
+      },
     ],
   });
+  const parsedReply = parseChatHtml(html)[3];
+  assert.deepEqual(parsedReply.swipes, ['Hello <there> & welcome. part two', 'Unselected alternative']);
+  assert.equal(parsedReply.swipeId, 0);
+});
+
+function swipeView(options = {}) {
+  return {
+    chat: { id: 'chat-swipes', character_id: 'char-1', persona_id: 'persona-1' },
+    character: {
+      id: 'char-1',
+      name: 'Mira',
+      first_messages: options.firstMessages ?? ['Greeting one', 'Greeting two'],
+    },
+    personas: [{ id: 'persona-1', name: 'Nino' }],
+    // Newest-first, with three consecutive bot alternatives for the latest reply.
+    chatMessages: [
+      { id: 13, is_bot: true, is_main: false, message: 'Third reply', metadata: {}, created_at: '2026-12-30T08:03:00Z' },
+      { id: 12, is_bot: true, is_main: false, message: 'Second reply', metadata: {}, created_at: '2026-12-30T08:02:00Z' },
+      { id: 11, is_bot: true, is_main: false, message: 'First reply', metadata: {}, created_at: '2026-12-30T08:01:00Z' },
+      { id: 10, is_bot: false, is_main: true, message: 'User prompt', metadata: {}, created_at: '2026-12-30T08:00:00Z' },
+      { id: 9, is_bot: true, is_main: true, message: 'Greeting one', metadata: {}, created_at: '2026-12-30T07:55:00Z' },
+    ],
+  };
+}
+
+test('collectTranscriptMessages keeps every reply alternative and greeting swipe', () => {
+  const view = swipeView();
+  const transcript = collectTranscriptMessages(view);
+  assert.equal(transcript.length, 3);
+  assert.deepEqual(transcript[0].swipes, ['Greeting one', 'Greeting two']);
+  assert.equal(transcript[0].swipeId, 0);
+  assert.equal(transcript[2].text, 'Third reply');
+  assert.deepEqual(transcript[2].swipes, ['First reply', 'Second reply', 'Third reply']);
+  assert.deepEqual(transcript[2].swipeIds, [11, 12, 13]);
+  assert.equal(transcript[2].swipeId, 2);
+  assert.equal(transcript[2].id, 13);
+
+  const byIndex = collectTranscriptMessages(view, { activeSwipe: { activeIndex: 1 } });
+  assert.equal(byIndex[2].text, 'Second reply');
+  assert.equal(byIndex[2].swipeId, 1);
+
+  const byId = collectTranscriptMessages(view, { activeSwipe: { activeId: 11 } });
+  assert.equal(byId[2].text, 'First reply');
+  assert.equal(byId[2].swipeId, 0);
+  assert.equal(byId[2].id, 11);
+});
+
+test('chat export keeps reply alternatives as SillyTavern swipes with the active swipe', () => {
+  const view = swipeView({ firstMessages: ['Greeting one'] });
+  const result = buildChatExport(view, {
+    chatId: 'chat-swipes',
+    exportedAt: new Date('2026-12-30T09:00:00Z'),
+    activeSwipe: { activeIndex: 1 },
+  });
+  assert.equal(result.messageCount, 3);
+  assert.deepEqual(result.json.messages, [
+    { userId: 0, msg: 'Greeting one' },
+    { userId: 1, msg: 'User prompt' },
+    {
+      userId: 0,
+      msg: 'Second reply',
+      swipes: ['First reply', 'Second reply', 'Third reply'],
+      swipe_id: 1,
+    },
+  ]);
 });
 
 test('parseChatHtml falls back to the embedded data block', () => {
