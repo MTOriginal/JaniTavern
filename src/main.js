@@ -1221,7 +1221,15 @@ function pageEditScript(text, { originalText = null, swipeId = null } = {}) {
     const chatIdString = chatId == null ? null : String(chatId);
     const previousText = target.message;
     const wrappers = [...document.querySelectorAll('[class*="messageDisplayWrapper"]')].filter(visible);
-    const wrapper = wrappers.at(-1) || null;
+    const lastWrapper = wrappers.at(-1) || null;
+    // JanitorAI renders reply alternatives side by side inside one botChoicesSlider.
+    const slider = lastWrapper?.closest('[class*="botChoicesSlider"]') || null;
+    const sliderItems = slider
+      ? [...slider.children].filter((el) => el.matches?.('[class*="messageDisplayWrapper"]'))
+      : [];
+    const wrapper = targetIndex >= 0 && targetIndex < sliderItems.length
+      ? sliderItems[targetIndex]
+      : lastWrapper;
     const controls = wrapper?.querySelector('[class*="messageControls"]') || null;
     const controlButtons = controls
       ? [...controls.querySelectorAll('button[class*="controlPanelButton"]')].filter((b) => visible(b) && !b.disabled)
