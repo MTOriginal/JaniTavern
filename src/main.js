@@ -1337,6 +1337,412 @@ function pageEditScript(text, { originalText = null, swipeId = null } = {}) {
   })()`;
 }
 
+function pageMessageTargetHelpersScript() {
+  return `
+    const normalizeTargetText = (value) => String(value ?? '')
+      .normalize('NFKC')
+      .replace(/\\r\\n?/g, '\\n')
+      .replace(/[\\u200B-\\u200D\\uFEFF]/g, '')
+      .replace(/\\s+/g, ' ')
+      .trim();
+    const collectFlatMessages = (store) => {
+      const list = [];
+      const entries = Array.isArray(store?.messages) ? store.messages : [];
+      for (const entry of entries) {
+        if (Array.isArray(entry)) {
+          for (let index = 0; index < entry.length; index += 1) {
+            const message = entry[index];
+            if (message && typeof message === 'object') list.push({ message, group: entry, groupIndex: index });
+          }
+        } else if (entry && typeof entry === 'object') {
+          list.push({ message: entry, group: [entry], groupIndex: 0 });
+        }
+      }
+      return list;
+    };
+    const targetRoleMatches = (message, role) => {
+      if (role === 'user') return message?.is_bot === false;
+      if (role === 'assistant') return message?.is_bot === true;
+      return true;
+    };
+    const resolveMessageTarget = (flat, target) => {
+      const messageId = target.messageId != null && String(target.messageId).trim() ? String(target.messageId).trim() : null;
+      const role = target.role === 'user' || target.role === 'assistant' ? target.role : null;
+      const originalText = typeof target.originalText === 'string' && target.originalText.length > 0 ? target.originalText : null;
+      if (messageId) {
+        const found = flat.find((entry) => entry.message?.id != null && String(entry.message.id) === messageId);
+        if (!found) return { ok: false, code: 'MESSAGE_NOT_FOUND', message: 'That synced message no longer exists in the open JanitorAI chat. Sync the chat again.' };
+        if (!targetRoleMatches(found.message, role)) return { ok: false, code: 'MESSAGE_MISMATCH', message: 'The synced JanitorAI message role no longer matches this SillyTavern message. Sync the chat again.' };
+        if (originalText !== null) {
+          const currentText = typeof found.message.message === 'string' ? found.message.message : '';
+          if (normalizeTargetText(currentText) !== normalizeTargetText(originalText)) {
+            return { ok: false, code: 'MESSAGE_MISMATCH', message: 'The synced JanitorAI message no longer matches this SillyTavern message. Sync the chat again.' };
+          }
+        }
+        return { ok: true, ...found, role };
+      }
+      if (originalText !== null) {
+        const wanted = normalizeTargetText(originalText);
+        const matches = flat.filter((entry) => targetRoleMatches(entry.message, role)
+          && typeof entry.message.message === 'string'
+          && normalizeTargetText(entry.message.message) === wanted);
+        if (matches.length === 0) return { ok: false, code: 'MESSAGE_NOT_FOUND', message: 'Could not find the synced message in the open JanitorAI chat. Sync the chat again.' };
+        return { ok: true, ...matches[matches.length - 1], role };
+      }
+      return { ok: false, code: 'INVALID_MESSAGE_TARGET', message: 'A synced JanitorAI message id or text is required.' };
+    };
+    const findMessageDisplayWrapper = (messageId) => {
+      if (messageId === null || messageId === undefined) return null;
+      const wanted = String(messageId);
+      const wrappers = [...document.querySelectorAll('[class*="messageDisplayWrapper"]')];
+      for (const wrapper of wrappers) {
+        const key = Object.keys(wrapper).find((name) => name.startsWith('__reactFiber$'));
+        let fiber = key ? wrapper[key] : null;
+        for (let depth = 0; fiber && depth < 10; depth += 1, fiber = fiber.return) {
+          const message = fiber.memoizedProps?.message;
+          if (message && message.id != null && String(message.id) === wanted) return wrapper;
+        }
+      }
+      return null;
+    };
+    const messageButtonLabel = (button) => String((button?.getAttribute('aria-label') || '') + ' ' + (button?.getAttribute('title') || '')).trim();
+  `;
+}
+
+function pageTargetEditScript(text, { chatId = null, messageId = null, role = null, originalText = null } = {}) {
+  const editedText = JSON.stringify(text);
+  const preferred = JSON.stringify({
+    chatId: chatId == null ? null : String(chatId),
+    messageId: messageId == null ? null : String(messageId),
+    role: role === 'user' || role === 'assistant' ? role : null,
+    originalText: typeof originalText === 'string' ? originalText : null,
+  });
+  return `(async () => {
+    const text = ${editedText};
+    const preferred = ${preferred};
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    const findButton = (label) => [...document.querySelectorAll('button')].find((b) => visible(b) && (b.innerText || '').trim() === label);
+    const textarea = document.querySelector('[data-chat-composer] textarea') || document.querySelector('textarea');
+    const composer = textarea?.closest('[data-chat-composer]') || document.querySelector('[data-chat-composer]');
+    if (!textarea || !composer) {
+      return { ok: false, code: 'NO_COMPOSER', message: 'The open JanitorAI page has no chat composer. Open a character chat and try again.' };
+    }
+    ${findReactStoreScript()}
+    ${pageMessageTargetHelpersScript()}
+    const stores = findStores();
+    const chatStore = stores.chatStore;
+    const generation = chatStore?.generationStore ?? null;
+    const input = chatStore?.inputStore ?? null;
+    const messagesStore = chatStore?.messagesStore ?? null;
+    const editorStore = chatStore?.messageEditorStore ?? null;
+    if (!chatStore || !chatStore.isChatReady || chatStore.chatInfo?.chat?.id == null) {
+      return { ok: false, code: 'NO_CHAT', message: 'The JanitorAI chat is not ready yet. Wait for it to finish loading, then try again.' };
+    }
+    const chatIdString = String(chatStore.chatInfo.chat.id);
+    if (preferred.chatId && chatIdString !== String(preferred.chatId)) {
+      return { ok: false, code: 'CHAT_MISMATCH', message: 'The JaniTavern window is showing JanitorAI chat ' + chatIdString + ', not the synced chat ' + preferred.chatId + '. Open the synced chat and try again.' };
+    }
+    const stopVisible = [...document.querySelectorAll('button')].some(
+      (b) => visible(b) && (String(b.className || '').includes('stopButton') || (b.innerText || '').trim() === 'Stop'),
+    );
+    if (generation?.isGenerationProcessing || generation?.isBusy || input?.showStopButton || messagesStore?.isMessageProcessing || stopVisible || findButton('Keep') || findButton('Stop')) {
+      return { ok: false, code: 'BUSY', message: 'JanitorAI is busy in the open chat. Wait for the current action to finish, then try again.' };
+    }
+    if (editorStore?.isOpen) {
+      return { ok: false, code: 'EDITOR_OPEN', message: 'Close the open JanitorAI message editor before using Live Edit.' };
+    }
+    const flat = collectFlatMessages(messagesStore);
+    const resolved = resolveMessageTarget(flat, preferred);
+    if (!resolved.ok) return resolved;
+    const target = resolved.message;
+    if (typeof messagesStore?.canEditMessage === 'function' && !messagesStore.canEditMessage(target)) {
+      return { ok: false, code: 'NOT_EDITABLE', message: 'JanitorAI cannot edit this message in this chat right now.' };
+    }
+    const previousText = typeof target.message === 'string' ? target.message : '';
+    const wrapper = findMessageDisplayWrapper(target.id);
+    if (wrapper && typeof wrapper.scrollIntoView === 'function') {
+      try { wrapper.scrollIntoView({ block: 'center' }); } catch {}
+      await sleep(80);
+    }
+    const controls = wrapper?.querySelector('[class*="messageControls"]') || null;
+    const controlButtons = controls
+      ? [...controls.querySelectorAll('button[class*="controlPanelButton"]')].filter((b) => visible(b) && !b.disabled)
+      : [];
+    const editButton = controlButtons.find((b) => /edit/i.test(messageButtonLabel(b))) || null;
+    let method = 'store';
+    if (editButton) {
+      method = 'button';
+      editButton.click();
+    } else {
+      if (!editorStore || typeof editorStore.open !== 'function') {
+        return { ok: false, code: 'NO_EDIT_BUTTON', message: 'Could not find the Edit button on the matching JanitorAI message. Scroll to it in the JanitorAI window and try again.' };
+      }
+      const opened = editorStore.open(target, target.message, 0, null);
+      if (opened === false) {
+        return { ok: false, code: 'NO_EDITOR', message: 'JanitorAI did not open the message editor. Wait for the chat to finish loading, then try again.' };
+      }
+    }
+    const findEditorTextarea = () => {
+      const fields = [...document.querySelectorAll('[class*="editor"] textarea, textarea[class*="_input_"]')]
+        .filter((el) => visible(el) && !el.closest('[data-chat-composer]'));
+      return fields[0] || null;
+    };
+    let editorTextarea = null;
+    let storeReady = false;
+    for (let i = 0; i < 60; i += 1) {
+      editorTextarea = findEditorTextarea();
+      storeReady = !editorStore || (editorStore.isOpen && editorStore.messageId != null && String(editorStore.messageId) === String(target.id));
+      if (editorTextarea && storeReady) break;
+      await sleep(50);
+    }
+    if (!editorTextarea || !storeReady) {
+      return { ok: false, code: 'NO_EDITOR', message: 'JanitorAI did not open the message editor for the synced message. Wait for the chat to finish loading, then try again.' };
+    }
+    const valueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    if (typeof valueSetter !== 'function') {
+      return { ok: false, code: 'NO_EDITOR', message: 'Could not update the JanitorAI editor text.' };
+    }
+    editorTextarea.focus();
+    valueSetter.call(editorTextarea, text);
+    try {
+      editorTextarea.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+    } catch {
+      editorTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    const findSaveButton = () => {
+      const buttons = [...document.querySelectorAll('button')].filter((b) => visible(b) && !b.disabled);
+      const headerSave = buttons.find((b) => String(b.className || '').includes('headerSave'));
+      if (headerSave) return headerSave;
+      const bottomSave = buttons.find((b) => {
+        const name = String(b.className || '');
+        if (name.includes('headerSave')) return false;
+        return Boolean(b.closest('[class*="buttons"]')) && /save/i.test(name);
+      });
+      if (bottomSave) return bottomSave;
+      return buttons.find((b) => /save/i.test(messageButtonLabel(b)) && !/cancel/i.test(messageButtonLabel(b))) || null;
+    };
+    let saveButton = null;
+    for (let i = 0; i < 60; i += 1) {
+      saveButton = findSaveButton();
+      if (saveButton) break;
+      await sleep(50);
+    }
+    if (!saveButton) {
+      return { ok: false, code: 'NO_SAVE_BUTTON', message: 'JanitorAI did not enable the Save button in the message editor. Check the edited text and try again.' };
+    }
+    saveButton.click();
+    const deadline = Date.now() + 20000;
+    let saved = false;
+    while (Date.now() < deadline) {
+      await sleep(100);
+      const openStore = Boolean(editorStore && editorStore.isOpen && editorStore.messageId != null && String(editorStore.messageId) === String(target.id));
+      const openDom = Boolean(findEditorTextarea());
+      if (editorStore) {
+        if (!openStore && !editorStore.isSaving) {
+          saved = true;
+          break;
+        }
+      } else if (!openDom) {
+        saved = true;
+        break;
+      }
+    }
+    if (!saved) {
+      return { ok: false, code: 'EDIT_SAVE_FAILED', message: 'JanitorAI did not finish saving the edited message. Check the JanitorAI window and try again.' };
+    }
+    let currentTarget = target;
+    if (typeof messagesStore?.findMessageById === 'function' && target.id != null) {
+      currentTarget = messagesStore.findMessageById(target.id) || target;
+    }
+    const finalText = typeof currentTarget.message === 'string' ? currentTarget.message : previousText;
+    return {
+      ok: true,
+      chatId: chatIdString,
+      messageId: target.id ?? null,
+      role: target.is_bot ? 'assistant' : 'user',
+      alternativeIndex: resolved.group.length > 1 ? resolved.groupIndex : null,
+      method,
+      changed: finalText !== previousText,
+      text: finalText,
+      previousText,
+    };
+  })()`;
+}
+
+function pageDeleteMessageScript({ chatId = null, messageId = null, role = null, originalText = null } = {}) {
+  const preferred = JSON.stringify({
+    chatId: chatId == null ? null : String(chatId),
+    messageId: messageId == null ? null : String(messageId),
+    role: role === 'user' || role === 'assistant' ? role : null,
+    originalText: typeof originalText === 'string' ? originalText : null,
+  });
+  return `(async () => {
+    const preferred = ${preferred};
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    const findButton = (label) => [...document.querySelectorAll('button')].find((b) => visible(b) && (b.innerText || '').trim() === label);
+    ${findReactStoreScript()}
+    ${pageMessageTargetHelpersScript()}
+    const stores = findStores();
+    const chatStore = stores.chatStore;
+    const generation = chatStore?.generationStore ?? null;
+    const input = chatStore?.inputStore ?? null;
+    const messagesStore = chatStore?.messagesStore ?? null;
+    if (!chatStore || !chatStore.isChatReady || chatStore.chatInfo?.chat?.id == null) {
+      return { ok: false, code: 'NO_CHAT', message: 'The JanitorAI chat is not ready yet. Wait for it to finish loading, then try again.' };
+    }
+    const chatIdString = String(chatStore.chatInfo.chat.id);
+    if (preferred.chatId && chatIdString !== String(preferred.chatId)) {
+      return { ok: false, code: 'CHAT_MISMATCH', message: 'The JaniTavern window is showing JanitorAI chat ' + chatIdString + ', not the synced chat ' + preferred.chatId + '. Open the synced chat and try again.' };
+    }
+    const stopVisible = [...document.querySelectorAll('button')].some(
+      (b) => visible(b) && (String(b.className || '').includes('stopButton') || (b.innerText || '').trim() === 'Stop'),
+    );
+    if (generation?.isGenerationProcessing || generation?.isBusy || input?.showStopButton || messagesStore?.isMessageProcessing || stopVisible || findButton('Keep') || findButton('Stop')) {
+      return { ok: false, code: 'BUSY', message: 'JanitorAI is busy in the open chat. Wait for the current action to finish, then try again.' };
+    }
+    if (chatStore.messageEditorStore?.isOpen) {
+      return { ok: false, code: 'EDITOR_OPEN', message: 'Close the open JanitorAI message editor before using Live Delete.' };
+    }
+    const flat = collectFlatMessages(messagesStore);
+    const resolved = resolveMessageTarget(flat, preferred);
+    if (!resolved.ok) return resolved;
+    const target = resolved.message;
+    if (target.is_bot !== false) {
+      return { ok: false, code: 'NOT_USER_MESSAGE', message: 'Live Delete only works on JanitorAI user messages.' };
+    }
+    const wrapper = findMessageDisplayWrapper(target.id);
+    if (!wrapper) {
+      return { ok: false, code: 'MESSAGE_NOT_RENDERED', message: 'Could not find the synced message on the JanitorAI page. Scroll to it in the JanitorAI window and try again.' };
+    }
+    if (typeof wrapper.scrollIntoView === 'function') {
+      try { wrapper.scrollIntoView({ block: 'center' }); } catch {}
+      await sleep(120);
+    }
+    const controls = wrapper.querySelector('[class*="messageControls"]') || wrapper;
+    const deleteButton = [...controls.querySelectorAll('button')].find((b) => !b.disabled && /delete/i.test(messageButtonLabel(b)));
+    if (!deleteButton) {
+      return { ok: false, code: 'NO_DELETE_CONTROL', message: 'Could not find the Delete button on the synced JanitorAI user message. Scroll to it in the JanitorAI window and try again.' };
+    }
+    const beforeCount = flat.length;
+    deleteButton.click();
+    let modal = null;
+    for (let i = 0; i < 80; i += 1) {
+      const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog')].filter(visible);
+      modal = dialogs.find((dialog) => /delete this message|delete message/i.test(dialog.innerText || '')
+        && [...dialog.querySelectorAll('button')].some((button) => (button.innerText || '').trim() === 'Delete')) || null;
+      if (modal) break;
+      await sleep(50);
+    }
+    if (!modal) {
+      const remaining = collectFlatMessages(messagesStore).some((entry) => entry.message?.id != null && String(entry.message.id) === String(target.id));
+      if (!remaining) {
+        return { ok: true, chatId: chatIdString, messageId: target.id ?? null, role: 'user', removedCount: beforeCount - collectFlatMessages(messagesStore).length, remainingCount: collectFlatMessages(messagesStore).length };
+      }
+      return { ok: false, code: 'NO_DELETE_CONFIRM', message: 'JanitorAI did not show the Delete confirmation. Check the JanitorAI window and try again.' };
+    }
+    const confirmButton = [...modal.querySelectorAll('button')].find((button) => visible(button) && !button.disabled && (button.innerText || '').trim() === 'Delete');
+    if (!confirmButton) {
+      return { ok: false, code: 'NO_DELETE_CONFIRM', message: 'Could not find the Delete confirmation button on the JanitorAI page.' };
+    }
+    confirmButton.click();
+    let remaining = collectFlatMessages(messagesStore);
+    let stillPresent = true;
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      await sleep(100);
+      remaining = collectFlatMessages(messagesStore);
+      stillPresent = remaining.some((entry) => entry.message?.id != null && String(entry.message.id) === String(target.id));
+      if (!stillPresent && !findMessageDisplayWrapper(target.id)) break;
+    }
+    if (stillPresent) {
+      return { ok: false, code: 'DELETE_FAILED', message: 'JanitorAI did not finish deleting the message. Check the JanitorAI window and try again.' };
+    }
+    return {
+      ok: true,
+      chatId: chatIdString,
+      messageId: target.id ?? null,
+      role: 'user',
+      removedCount: Math.max(1, beforeCount - remaining.length),
+      remainingCount: remaining.length,
+    };
+  })()`;
+}
+
+function pageForkMessageScript({ chatId = null, messageId = null, role = null, originalText = null } = {}) {
+  const preferred = JSON.stringify({
+    chatId: chatId == null ? null : String(chatId),
+    messageId: messageId == null ? null : String(messageId),
+    role: role === 'user' || role === 'assistant' ? role : null,
+    originalText: typeof originalText === 'string' ? originalText : null,
+  });
+  return `(async () => {
+    const preferred = ${preferred};
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    const findButton = (label) => [...document.querySelectorAll('button')].find((b) => visible(b) && (b.innerText || '').trim() === label);
+    ${findReactStoreScript()}
+    ${pageMessageTargetHelpersScript()}
+    const stores = findStores();
+    const chatStore = stores.chatStore;
+    const generation = chatStore?.generationStore ?? null;
+    const input = chatStore?.inputStore ?? null;
+    const messagesStore = chatStore?.messagesStore ?? null;
+    if (!chatStore || !chatStore.isChatReady || chatStore.chatInfo?.chat?.id == null) {
+      return { ok: false, code: 'NO_CHAT', message: 'The JanitorAI chat is not ready yet. Wait for it to finish loading, then try again.' };
+    }
+    const chatIdString = String(chatStore.chatInfo.chat.id);
+    if (preferred.chatId && chatIdString !== String(preferred.chatId)) {
+      return { ok: false, code: 'CHAT_MISMATCH', message: 'The JaniTavern window is showing JanitorAI chat ' + chatIdString + ', not the synced chat ' + preferred.chatId + '. Open the synced chat and try again.' };
+    }
+    const stopVisible = [...document.querySelectorAll('button')].some(
+      (b) => visible(b) && (String(b.className || '').includes('stopButton') || (b.innerText || '').trim() === 'Stop'),
+    );
+    if (generation?.isGenerationProcessing || generation?.isBusy || input?.showStopButton || messagesStore?.isMessageProcessing || stopVisible || findButton('Keep') || findButton('Stop')) {
+      return { ok: false, code: 'BUSY', message: 'JanitorAI is busy in the open chat. Wait for the current action to finish, then try again.' };
+    }
+    if (chatStore.messageEditorStore?.isOpen) {
+      return { ok: false, code: 'EDITOR_OPEN', message: 'Close the open JanitorAI message editor before using Live Fork.' };
+    }
+    const flat = collectFlatMessages(messagesStore);
+    const resolved = resolveMessageTarget(flat, preferred);
+    if (!resolved.ok) return resolved;
+    const target = resolved.message;
+    const wrapper = findMessageDisplayWrapper(target.id);
+    if (!wrapper) {
+      return { ok: false, code: 'MESSAGE_NOT_RENDERED', message: 'Could not find the synced message on the JanitorAI page. Scroll to it in the JanitorAI window and try again.' };
+    }
+    if (typeof wrapper.scrollIntoView === 'function') {
+      try { wrapper.scrollIntoView({ block: 'center' }); } catch {}
+      await sleep(120);
+    }
+    const moreButton = [...wrapper.querySelectorAll('button')].find((b) => !b.disabled && /more/i.test(messageButtonLabel(b)));
+    if (!moreButton) {
+      return { ok: false, code: 'NO_MORE_CONTROL', message: 'Could not find the message actions menu on the synced JanitorAI message. Scroll to it in the JanitorAI window and try again.' };
+    }
+    moreButton.click();
+    let forkButton = null;
+    for (let i = 0; i < 80; i += 1) {
+      forkButton = [...document.querySelectorAll('button, [role="menuitem"]')].find((item) => visible(item)
+        && !item.disabled
+        && (item.innerText || '').replace(/\\s+/g, ' ').trim() === 'Fork into new chat');
+      if (forkButton) break;
+      await sleep(50);
+    }
+    if (!forkButton) {
+      return { ok: false, code: 'NO_FORK_ACTION', message: 'Could not find "Fork into new chat" in the JanitorAI message menu. Check the JanitorAI window and try again.' };
+    }
+    forkButton.click();
+    return {
+      ok: true,
+      chatId: chatIdString,
+      messageId: target.id ?? null,
+      role: target.is_bot ? 'assistant' : 'user',
+    };
+  })()`;
+}
+
 function pageSwipeNavigationScript(direction) {
   const targetDirection = direction === 'next' ? 'next' : 'previous';
   return `(async () => {
@@ -1861,7 +2267,7 @@ async function runPageChat({ prompt, signal, onDelta, regenerate = false, contin
   }
 }
 
-async function runPageEdit({ text, originalText = null, swipeId = null, signal } = {}) {
+async function runPageEdit({ text, originalText = null, swipeId = null, chatId = null, messageId = null, role = null, signal } = {}) {
   const editedText = typeof text === 'string' ? text : '';
   if (!editedText.trim()) throw new BridgeError('Provide edited message text.', { code: 'EMPTY_EDIT', status: 400 });
   if (signal?.aborted) {
@@ -1878,20 +2284,36 @@ async function runPageEdit({ text, originalText = null, swipeId = null, signal }
   const contents = findHelperContents();
   if (!contents) {
     throw new BridgeError(
-      'Open a character chat in the JanitorAI window before editing a reply in the open chat.',
+      'Open a character chat in the JanitorAI window before editing a message in the open chat.',
       { code: 'NO_JANI_PAGE', status: 409 },
     );
   }
   const startedAt = Date.now();
+  const targeted = chatId != null || messageId != null || role != null;
+  const script = targeted
+    ? pageTargetEditScript(editedText, { chatId, messageId, role, originalText })
+    : pageEditScript(editedText, { originalText, swipeId });
   const result = await contents
-    .executeJavaScript(pageEditScript(editedText, { originalText, swipeId }), false)
+    .executeJavaScript(script, false)
     .catch((err) => ({ ok: false, code: 'PAGE_SCRIPT_ERROR', message: `Could not control the JanitorAI page: ${err.message}` }));
   if (!result?.ok) {
     throw new BridgeError(
-      result?.message || 'Could not edit the latest reply in the open JanitorAI chat.',
+      result?.message || 'Could not edit the matching message in the open JanitorAI chat.',
       {
         code: result?.code ?? 'PAGE_EDIT_FAILED',
-        status: ['BUSY', 'EDITOR_OPEN', 'NOT_EDITABLE', 'NO_MESSAGE', 'SWIPE_NOT_FOUND', 'SWIPE_NAVIGATION_FAILED'].includes(result?.code) ? 409 : 502,
+        status: [
+          'BUSY',
+          'EDITOR_OPEN',
+          'NOT_EDITABLE',
+          'NO_MESSAGE',
+          'SWIPE_NOT_FOUND',
+          'SWIPE_NAVIGATION_FAILED',
+          'CHAT_MISMATCH',
+          'MESSAGE_NOT_FOUND',
+          'MESSAGE_MISMATCH',
+          'INVALID_MESSAGE_TARGET',
+          'NO_EDIT_BUTTON',
+        ].includes(result?.code) ? 409 : 502,
       },
     );
   }
@@ -1900,7 +2322,139 @@ async function runPageEdit({ text, originalText = null, swipeId = null, signal }
     changed: result.changed === true,
     chatId: result.chatId ?? null,
     messageId: result.messageId ?? null,
+    role: result.role === 'user' || result.role === 'assistant' ? result.role : null,
     alternativeIndex: Number.isInteger(result.alternativeIndex) ? result.alternativeIndex : null,
+    durationMs: Date.now() - startedAt,
+  };
+}
+
+function normalizePageMessageTarget({ chatId = null, messageId = null, role = null, originalText = null } = {}) {
+  return {
+    chatId: chatId != null && String(chatId).trim() ? String(chatId).trim() : null,
+    messageId: messageId != null && String(messageId).trim() ? String(messageId).trim() : null,
+    role: role === 'user' || role === 'assistant' ? role : null,
+    originalText: typeof originalText === 'string' ? originalText : null,
+  };
+}
+
+async function preparePageMessageAction({ chatId = null, messageId = null, role = null, originalText = null, signal } = {}) {
+  if (signal?.aborted) {
+    const aborted = new Error('Aborted');
+    aborted.name = 'AbortError';
+    throw aborted;
+  }
+  await waitForPendingChatNavigation();
+  if (signal?.aborted) {
+    const aborted = new Error('Aborted');
+    aborted.name = 'AbortError';
+    throw aborted;
+  }
+  const contents = findHelperContents();
+  if (!contents) {
+    throw new BridgeError(
+      'Open a character chat in the JanitorAI window before using live message actions.',
+      { code: 'NO_JANI_PAGE', status: 409 },
+    );
+  }
+  const target = normalizePageMessageTarget({ chatId, messageId, role, originalText });
+  return { contents, target };
+}
+
+async function runPageDelete({ chatId = null, messageId = null, role = null, originalText = null, signal } = {}) {
+  const { contents, target } = await preparePageMessageAction({ chatId, messageId, role, originalText, signal });
+  if (!target.messageId && !target.originalText) {
+    throw new BridgeError('A synced JanitorAI message target is required.', { code: 'INVALID_MESSAGE_TARGET', status: 400 });
+  }
+  const startedAt = Date.now();
+  const result = await contents
+    .executeJavaScript(pageDeleteMessageScript(target), false)
+    .catch((err) => ({ ok: false, code: 'PAGE_SCRIPT_ERROR', message: `Could not control the JanitorAI page: ${err.message}` }));
+  if (!result?.ok) {
+    throw new BridgeError(
+      result?.message || 'Could not delete the synced message in the open JanitorAI chat.',
+      {
+        code: result?.code ?? 'PAGE_DELETE_FAILED',
+        status: [
+          'BUSY',
+          'EDITOR_OPEN',
+          'CHAT_MISMATCH',
+          'MESSAGE_NOT_FOUND',
+          'MESSAGE_MISMATCH',
+          'INVALID_MESSAGE_TARGET',
+          'NOT_USER_MESSAGE',
+          'MESSAGE_NOT_RENDERED',
+          'NO_DELETE_CONTROL',
+          'NO_DELETE_CONFIRM',
+          'DELETE_FAILED',
+        ].includes(result?.code) ? 409 : 502,
+      },
+    );
+  }
+  return {
+    chatId: result.chatId ?? target.chatId ?? null,
+    messageId: result.messageId ?? target.messageId ?? null,
+    role: 'user',
+    removedCount: Number.isInteger(result.removedCount) ? result.removedCount : 0,
+    remainingCount: Number.isInteger(result.remainingCount) ? result.remainingCount : null,
+    durationMs: Date.now() - startedAt,
+  };
+}
+
+async function runPageFork({ chatId = null, messageId = null, role = null, originalText = null, signal } = {}) {
+  const { contents, target } = await preparePageMessageAction({ chatId, messageId, role, originalText, signal });
+  if (!target.messageId && !target.originalText) {
+    throw new BridgeError('A synced JanitorAI message target is required.', { code: 'INVALID_MESSAGE_TARGET', status: 400 });
+  }
+  const startedAt = Date.now();
+  const result = await contents
+    .executeJavaScript(pageForkMessageScript(target), false)
+    .catch((err) => ({ ok: false, code: 'PAGE_SCRIPT_ERROR', message: `Could not control the JanitorAI page: ${err.message}` }));
+  if (!result?.ok) {
+    throw new BridgeError(
+      result?.message || 'Could not fork the synced message into a new JanitorAI chat.',
+      {
+        code: result?.code ?? 'PAGE_FORK_FAILED',
+        status: [
+          'BUSY',
+          'EDITOR_OPEN',
+          'CHAT_MISMATCH',
+          'MESSAGE_NOT_FOUND',
+          'MESSAGE_MISMATCH',
+          'INVALID_MESSAGE_TARGET',
+          'MESSAGE_NOT_RENDERED',
+          'NO_MORE_CONTROL',
+          'NO_FORK_ACTION',
+        ].includes(result?.code) ? 409 : 502,
+      },
+    );
+  }
+  const beforeChatId = result.chatId == null ? null : String(result.chatId);
+  let newChatId = null;
+  if (!contents.isDestroyed()) {
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline && !contents.isDestroyed()) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      if (contents.isDestroyed()) break;
+      try {
+        const currentUrl = new URL(contents.getURL());
+        const match = currentUrl.pathname.match(/^\/chats\/([^/]+)\/?$/);
+        if (match) {
+          const currentChatId = decodeURIComponent(match[1]);
+          if (currentChatId && currentChatId !== beforeChatId) {
+            newChatId = currentChatId;
+            break;
+          }
+        }
+      } catch {
+        // Keep waiting while the JanitorAI page finishes navigating.
+      }
+    }
+  }
+  return {
+    chatId: beforeChatId,
+    newChatId,
+    messageId: result.messageId ?? target.messageId ?? null,
+    role: result.role === 'user' || result.role === 'assistant' ? result.role : null,
     durationMs: Date.now() - startedAt,
   };
 }
@@ -2367,6 +2921,89 @@ async function listJanitorCharacterChats({ characterId } = {}) {
   };
 }
 
+async function openJanitorCharacterChat({ characterId, characterName = '', chatId = null } = {}) {
+  const id = characterId == null ? '' : String(characterId).trim();
+  if (!id) {
+    throw new BridgeError('The current SillyTavern character is not linked to a JanitorAI character.', {
+      code: 'INVALID_CHARACTER_ID',
+      status: 400,
+    });
+  }
+  let resolvedChatId = chatId != null && String(chatId).trim() ? String(chatId).trim() : null;
+  let chatMeta = null;
+  if (!resolvedChatId) {
+    const listed = await listJanitorCharacterChats({ characterId: id });
+    const chats = Array.isArray(listed?.chats) ? listed.chats.slice() : [];
+    if (chats.length === 0) {
+      throw new BridgeError(`${characterName || 'That character'} has no JanitorAI chats to open.`, {
+        code: 'NO_CHATS',
+        status: 404,
+      });
+    }
+    const timestampOf = (chat) => {
+      for (const value of [chat?.updatedAt, chat?.createdAt]) {
+        const parsed = Date.parse(value || '');
+        if (Number.isFinite(parsed)) return parsed;
+      }
+      return 0;
+    };
+    if (chats.some((chat) => timestampOf(chat) > 0)) {
+      chats.sort((a, b) => timestampOf(b) - timestampOf(a));
+    }
+    const latest = chats[0];
+    resolvedChatId = String(latest.id);
+    chatMeta = latest;
+  }
+
+  let view = null;
+  try {
+    view = await client.getChat(resolvedChatId);
+  } catch (err) {
+    log('warn', `Could not read JanitorAI chat ${resolvedChatId}: ${err.message}`);
+  }
+  if (!view?.chat) {
+    throw new BridgeError('JanitorAI did not return that chat.', { code: 'CHAT_NOT_FOUND', status: 404 });
+  }
+  const actualChatId = String(view.chat.id ?? resolvedChatId);
+  const viewCharacterId = view.chat.character_id ?? view.character?.id ?? id;
+  if (viewCharacterId != null && String(viewCharacterId) !== id) {
+    throw new BridgeError('That JanitorAI chat belongs to a different character.', {
+      code: 'CHARACTER_MISMATCH',
+      status: 409,
+    });
+  }
+  const resolvedCharacterName = view.character?.name || chatMeta?.characterName || characterName || target?.characterName || '';
+  target = {
+    chatId: actualChatId,
+    characterId: viewCharacterId ?? id,
+    characterName: resolvedCharacterName,
+    personaId: view.chat.persona_id ?? chatMeta?.personaId ?? null,
+    size: Array.isArray(view.chatMessages) ? view.chatMessages.length : null,
+    detectedAt: Date.now(),
+  };
+  broadcastState();
+  if (!janitorPageContents()) {
+    createJanitorWindow();
+  } else if (janitorWindow && !janitorWindow.isDestroyed()) {
+    if (janitorWindow.isMinimized()) janitorWindow.restore();
+    janitorWindow.show();
+    janitorWindow.focus();
+  }
+  const navigation = navigateJanitorToChat(actualChatId);
+  if (navigation) {
+    await withTimeout(navigation, 20000, 'JanitorAI chat page did not finish loading.').catch((err) => {
+      log('warn', `Continuing while JanitorAI chat ${actualChatId} loads: ${err.message}`);
+    });
+  }
+  return {
+    chatId: actualChatId,
+    characterId: viewCharacterId == null ? id : String(viewCharacterId),
+    characterName: resolvedCharacterName,
+    summary: typeof view.chat.summary === 'string' ? view.chat.summary : (chatMeta?.summary || ''),
+    updatedAt: view.chat.updated_at ?? chatMeta?.updatedAt ?? null,
+  };
+}
+
 function handleReplySaved(info) {
   if (!info?.chatId) return;
   const chatId = String(info.chatId);
@@ -2503,8 +3140,11 @@ async function startServer() {
     runHelper: runPageHelper,
     runPageChat,
     runPageEdit,
+    runPageDelete,
+    runPageFork,
     runPageSwipeNav,
     runNewChat: createNewJanitorChat,
+    openCharacterChat: openJanitorCharacterChat,
     exportCurrentChat: exportCurrentJanitorChat,
     getChatTranscript: getJanitorChatTranscript,
     listJanitorChats: listJanitorCharacterChats,

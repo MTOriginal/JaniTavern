@@ -367,8 +367,11 @@ export function createOpenAiServer({
   runHelper = null,
   runPageChat = null,
   runPageEdit = null,
+  runPageDelete = null,
+  runPageFork = null,
   runPageSwipeNav = null,
   runNewChat = null,
+  openCharacterChat = null,
   exportCurrentChat = null,
   getChatTranscript = null,
   listJanitorChats = null,
@@ -725,6 +728,11 @@ export function createOpenAiServer({
         }
         const originalText = typeof body.originalText === 'string' ? body.originalText : null;
         const swipeId = Number.isInteger(body.swipeId) && body.swipeId >= 0 ? body.swipeId : null;
+        const target = parseMessageTargetBody(body);
+        if (target.error) {
+          sendApiError(res, 400, target.error, { code: 'INVALID_MESSAGE_TARGET' });
+          return;
+        }
         if (typeof runPageEdit !== 'function') {
           sendApiError(res, 503, 'Open-chat editing is not available. Restart JaniTavern before editing the open chat.', {
             code: 'PAGE_EDIT_UNAVAILABLE',
@@ -737,7 +745,70 @@ export function createOpenAiServer({
           });
           return;
         }
-        await handleEdit(req, res, { text, originalText, swipeId, runPageEdit, queue, onLog, onConsole });
+        await handleEdit(req, res, {
+          text,
+          originalText,
+          swipeId,
+          chatId: target.chatId,
+          messageId: target.messageId,
+          role: target.role,
+          runPageEdit,
+          queue,
+          onLog,
+          onConsole,
+        });
+        return;
+      }
+
+      if (url.pathname === '/jani/delete' || url.pathname === '/jani/fork') {
+        const isDelete = url.pathname === '/jani/delete';
+        const actionLabel = isDelete ? 'Live Delete' : 'Live Fork';
+        const current = getSettings();
+        const denied = checkExtensionAccess(req, current);
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for ${url.pathname}.`, { code: 'method_not_allowed' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendApiError(res, 400, 'Request body must be a JSON object.', { code: 'INVALID_MESSAGE_ACTION' });
+          return;
+        }
+        const target = parseMessageTargetBody(body);
+        if (target.error) {
+          sendApiError(res, 400, target.error, { code: 'INVALID_MESSAGE_TARGET' });
+          return;
+        }
+        if (!target.messageId && !target.originalText) {
+          sendApiError(res, 400, 'Provide the synced `messageId` or `originalText`.', { code: 'INVALID_MESSAGE_TARGET' });
+          return;
+        }
+        if (isDelete && target.role && target.role !== 'user') {
+          sendApiError(res, 400, 'Live Delete only works on user messages.', { code: 'NOT_USER_MESSAGE' });
+          return;
+        }
+        const runner = isDelete ? runPageDelete : runPageFork;
+        if (typeof runner !== 'function') {
+          sendApiError(res, 503, `${actionLabel} is not available. Restart JaniTavern before using ${actionLabel}.`, {
+            code: isDelete ? 'PAGE_DELETE_UNAVAILABLE' : 'PAGE_FORK_UNAVAILABLE',
+          });
+          return;
+        }
+        if (current.sendNewChat !== false) {
+          sendApiError(res, 409, `Turn off "Start a new JanitorAI chat for every prompt" in JaniTavern Settings or JaniTavern Extra's JaniTavern settings to use ${actionLabel} in the open JanitorAI chat.`, {
+            code: 'OPEN_CHAT_DISABLED',
+          });
+          return;
+        }
+        if (isDelete) {
+          await handleMessageDelete(req, res, { target, runPageDelete, queue, onLog, onConsole });
+        } else {
+          await handleMessageFork(req, res, { target, runPageFork, queue, onLog, onConsole });
+        }
         return;
       }
 
@@ -819,6 +890,80 @@ export function createOpenAiServer({
           const payload = publicErrorPayload(err);
           onLog('error', `Open New Chat failed: ${payload.message}`);
           onConsole({ kind: 'error', title: 'Open New Chat failed', error: payload.message });
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+        }
+        return;
+      }
+
+      if (url.pathname === '/jani/open-chat') {
+        const denied = checkExtensionAccess(req, getSettings());
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/open-chat.`, { code: 'method_not_allowed' });
+          return;
+        }
+        if (typeof openCharacterChat !== 'function') {
+          sendApiError(res, 503, 'Opening a character chat is not available. Restart JaniTavern before using Open Chat Page.', {
+            code: 'OPEN_CHAT_PAGE_UNAVAILABLE',
+          });
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+          return;
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendApiError(res, 400, 'Request body must be a JSON object.', { code: 'INVALID_OPEN_CHAT_REQUEST' });
+          return;
+        }
+        const characterId = body.characterId == null ? '' : String(body.characterId).trim();
+        if (!characterId) {
+          sendApiError(res, 400, 'The current SillyTavern character is not linked to a JanitorAI character.', {
+            code: 'INVALID_CHARACTER_ID',
+          });
+          return;
+        }
+        if (body.chatId !== undefined && body.chatId !== null && (typeof body.chatId !== 'string' || !body.chatId.trim())) {
+          sendApiError(res, 400, 'chatId must be a non-empty string when provided.', { code: 'INVALID_CHAT_ID' });
+          return;
+        }
+        try {
+          const result = await openCharacterChat({
+            characterId,
+            characterName: typeof body.characterName === 'string' ? body.characterName : '',
+            chatId: body.chatId || null,
+          });
+          const payload = {
+            ok: true,
+            chatId: result?.chatId == null ? null : String(result.chatId),
+            characterId: result?.characterId == null ? null : String(result.characterId),
+            characterName: result?.characterName || '',
+            summary: typeof result?.summary === 'string' ? result.summary : '',
+            updatedAt: result?.updatedAt ?? null,
+          };
+          onLog('info', `Opened JanitorAI chat ${payload.chatId ?? 'unknown'} for ${payload.characterName || 'character'} from SillyTavern.`);
+          onConsole({
+            kind: 'open-chat',
+            tone: 'ok',
+            title: 'JanitorAI chat page opened',
+            details: [
+              { label: 'JanitorAI chat', value: payload.chatId ?? 'unknown' },
+              ...(payload.characterName ? [{ label: 'Bot', value: payload.characterName }] : []),
+              { label: 'Source', value: 'Open Chat Page in JaniTavern Extra' },
+            ],
+          });
+          sendJson(res, 200, payload);
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          onLog('error', `Open Chat Page failed: ${payload.message}`);
+          onConsole({ kind: 'error', title: 'Open Chat Page failed', error: payload.message });
           sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
         }
         return;
@@ -1148,25 +1293,92 @@ function isAuthorized(req, apiKey) {
   return supplied === apiKey;
 }
 
-async function handleEdit(req, res, { text, originalText = null, swipeId = null, runPageEdit, queue, onLog, onConsole }) {
+function parseMessageTargetBody(body) {
+  const result = { chatId: null, messageId: null, role: null, originalText: null, error: null };
+  if (body.chatId !== undefined && body.chatId !== null) {
+    if (typeof body.chatId !== 'string' && typeof body.chatId !== 'number') {
+      result.error = '`chatId` must be a string or number.';
+      return result;
+    }
+    const chatId = String(body.chatId).trim();
+    if (!chatId) {
+      result.error = '`chatId` must not be empty.';
+      return result;
+    }
+    result.chatId = chatId;
+  }
+  if (body.messageId !== undefined && body.messageId !== null) {
+    if (typeof body.messageId !== 'string' && typeof body.messageId !== 'number') {
+      result.error = '`messageId` must be a string or number.';
+      return result;
+    }
+    const messageId = String(body.messageId).trim();
+    if (!messageId) {
+      result.error = '`messageId` must not be empty.';
+      return result;
+    }
+    result.messageId = messageId;
+  }
+  if (body.role !== undefined && body.role !== null) {
+    const role = String(body.role).trim().toLowerCase();
+    if (role === 'user') result.role = 'user';
+    else if (role === 'assistant' || role === 'bot' || role === 'character') result.role = 'assistant';
+    else {
+      result.error = '`role` must be "user" or "assistant".';
+      return result;
+    }
+  }
+  if (typeof body.originalText === 'string' && body.originalText.length > 0) {
+    result.originalText = body.originalText;
+  }
+  return result;
+}
+
+async function handleEdit(
+  req,
+  res,
+  {
+    text,
+    originalText = null,
+    swipeId = null,
+    chatId = null,
+    messageId = null,
+    role = null,
+    runPageEdit,
+    queue,
+    onLog,
+    onConsole,
+  },
+) {
   const abort = new AbortController();
   res.on('close', () => {
     if (!res.writableEnded) abort.abort();
   });
   const startedAt = Date.now();
   try {
+    const targeted = chatId != null || messageId != null || role != null;
     const editArgs = { text, signal: abort.signal };
     if (typeof originalText === 'string' && originalText.length > 0) editArgs.originalText = originalText;
     if (Number.isInteger(swipeId)) editArgs.swipeId = swipeId;
+    if (targeted) {
+      if (chatId != null) editArgs.chatId = chatId;
+      if (messageId != null) editArgs.messageId = messageId;
+      if (role != null) editArgs.role = role;
+    }
     const result = await queue.run(() => runPageEdit(editArgs), abort.signal);
     if (abort.signal.aborted) return;
     const finalText = typeof result?.text === 'string' ? result.text : text;
     const changed = typeof result?.changed === 'boolean' ? result.changed : finalText !== text;
-    const chatId = result?.chatId == null ? null : String(result.chatId);
+    const resultChatId = result?.chatId == null ? null : String(result.chatId);
+    const resultMessageId = result?.messageId == null ? null : String(result.messageId);
+    const resultRole = result?.role === 'user' || result?.role === 'assistant' ? result.role : null;
+    const alternativeIndex = Number.isInteger(result?.alternativeIndex) ? result.alternativeIndex : null;
     const durationMs = result?.durationMs ?? Date.now() - startedAt;
     onLog(
       'info',
-      `Edited the latest JanitorAI reply from SillyTavern (${finalText.length} chars${changed ? '' : ', no change'}${chatId ? `, chat ${chatId}` : ''}).`,
+      targeted
+        ? `Edited a synced JanitorAI message from SillyTavern (${finalText.length} chars${changed ? '' : ', no change'}${resultChatId ? `, chat ${resultChatId}` : ''}).`
+        : `Edited the latest JanitorAI reply from SillyTavern (${finalText.length} chars${changed ? '' : ', no change'}${resultChatId ? `, chat ${resultChatId}` : ''}).`,
     );
     onConsole({
       kind: 'edit',
@@ -1175,7 +1387,9 @@ async function handleEdit(req, res, { text, originalText = null, swipeId = null,
       reply: finalText,
       details: [
         { label: 'Duration', value: formatDuration(durationMs) },
-        ...(chatId ? [{ label: 'JanitorAI chat', value: chatId }] : []),
+        ...(resultChatId ? [{ label: 'JanitorAI chat', value: resultChatId }] : []),
+        ...(resultMessageId ? [{ label: 'JanitorAI message', value: resultMessageId }] : []),
+        ...(resultRole ? [{ label: 'Message role', value: resultRole === 'user' ? 'User' : 'Character' }] : []),
         { label: 'Result', value: changed ? 'Message updated' : 'Text was already identical' },
         { label: 'Source', value: 'Live Edit in JaniTavern Extra' },
       ],
@@ -1184,7 +1398,10 @@ async function handleEdit(req, res, { text, originalText = null, swipeId = null,
       ok: true,
       text: finalText,
       changed,
-      chatId,
+      chatId: resultChatId,
+      messageId: resultMessageId,
+      role: resultRole,
+      alternativeIndex,
       durationMs,
     });
   } catch (err) {
@@ -1201,6 +1418,139 @@ async function handleEdit(req, res, { text, originalText = null, swipeId = null,
     onConsole({
       kind: 'error',
       title: 'Live Edit failed',
+      error: err.message,
+      details: [{ label: 'Duration', value: formatDuration(Date.now() - startedAt) }],
+    });
+    const payload = publicErrorPayload(err);
+    sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+  }
+}
+
+async function handleMessageDelete(req, res, { target, runPageDelete, queue, onLog, onConsole }) {
+  const abort = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) abort.abort();
+  });
+  const startedAt = Date.now();
+  try {
+    const args = { signal: abort.signal };
+    if (target.chatId) args.chatId = target.chatId;
+    if (target.messageId) args.messageId = target.messageId;
+    if (target.role) args.role = target.role;
+    if (typeof target.originalText === 'string' && target.originalText.length > 0) args.originalText = target.originalText;
+    const result = await queue.run(() => runPageDelete(args), abort.signal);
+    if (abort.signal.aborted) return;
+    const chatId = result?.chatId == null ? target.chatId ?? null : String(result.chatId);
+    const messageId = result?.messageId == null ? target.messageId ?? null : String(result.messageId);
+    const durationMs = result?.durationMs ?? Date.now() - startedAt;
+    const removedCount = Number.isInteger(result?.removedCount) ? result.removedCount : 1;
+    const remainingCount = Number.isInteger(result?.remainingCount) ? result.remainingCount : null;
+    onLog(
+      'info',
+      `Deleted JanitorAI user message ${messageId ?? 'unknown'} from SillyTavern${removedCount > 1 ? ` (${removedCount} messages removed)` : ''}${chatId ? ` (chat ${chatId})` : ''}.`,
+    );
+    onConsole({
+      kind: 'delete',
+      tone: 'ok',
+      title: 'JanitorAI message deleted from SillyTavern',
+      details: [
+        { label: 'Duration', value: formatDuration(durationMs) },
+        ...(chatId ? [{ label: 'JanitorAI chat', value: chatId }] : []),
+        ...(messageId ? [{ label: 'JanitorAI message', value: messageId }] : []),
+        { label: 'Removed', value: `${removedCount} message${removedCount === 1 ? '' : 's'}` },
+        ...(remainingCount != null ? [{ label: 'Messages remaining', value: String(remainingCount) }] : []),
+        { label: 'Source', value: 'Live Delete in JaniTavern Extra' },
+      ],
+    });
+    sendJson(res, 200, {
+      ok: true,
+      chatId,
+      messageId,
+      role: 'user',
+      removedCount,
+      remainingCount,
+      durationMs,
+    });
+  } catch (err) {
+    if (abort.signal.aborted || err?.name === 'AbortError') {
+      onLog('info', 'Live Delete was cancelled.');
+      onConsole({
+        kind: 'notice',
+        title: 'Live Delete cancelled',
+        details: [{ label: 'Duration', value: formatDuration(Date.now() - startedAt) }],
+      });
+      return;
+    }
+    onLog('error', `Live Delete failed: ${err.message}`);
+    onConsole({
+      kind: 'error',
+      title: 'Live Delete failed',
+      error: err.message,
+      details: [{ label: 'Duration', value: formatDuration(Date.now() - startedAt) }],
+    });
+    const payload = publicErrorPayload(err);
+    sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+  }
+}
+
+async function handleMessageFork(req, res, { target, runPageFork, queue, onLog, onConsole }) {
+  const abort = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) abort.abort();
+  });
+  const startedAt = Date.now();
+  try {
+    const args = { signal: abort.signal };
+    if (target.chatId) args.chatId = target.chatId;
+    if (target.messageId) args.messageId = target.messageId;
+    if (target.role) args.role = target.role;
+    if (typeof target.originalText === 'string' && target.originalText.length > 0) args.originalText = target.originalText;
+    const result = await queue.run(() => runPageFork(args), abort.signal);
+    if (abort.signal.aborted) return;
+    const chatId = result?.chatId == null ? target.chatId ?? null : String(result.chatId);
+    const newChatId = result?.newChatId == null ? null : String(result.newChatId);
+    const messageId = result?.messageId == null ? target.messageId ?? null : String(result.messageId);
+    const role = result?.role === 'user' || result?.role === 'assistant' ? result.role : null;
+    const durationMs = result?.durationMs ?? Date.now() - startedAt;
+    onLog(
+      'info',
+      `Forked JanitorAI message ${messageId ?? 'unknown'} into a new chat from SillyTavern${newChatId ? ` (new chat ${newChatId})` : ''}.`,
+    );
+    onConsole({
+      kind: 'fork',
+      tone: 'ok',
+      title: 'JanitorAI message forked into a new chat from SillyTavern',
+      details: [
+        { label: 'Duration', value: formatDuration(durationMs) },
+        ...(chatId ? [{ label: 'Source JanitorAI chat', value: chatId }] : []),
+        ...(newChatId ? [{ label: 'New JanitorAI chat', value: newChatId }] : []),
+        ...(messageId ? [{ label: 'JanitorAI message', value: messageId }] : []),
+        ...(role ? [{ label: 'Message role', value: role === 'user' ? 'User' : 'Character' }] : []),
+        { label: 'Source', value: 'Live Fork in JaniTavern Extra' },
+      ],
+    });
+    sendJson(res, 200, {
+      ok: true,
+      chatId,
+      newChatId,
+      messageId,
+      role,
+      durationMs,
+    });
+  } catch (err) {
+    if (abort.signal.aborted || err?.name === 'AbortError') {
+      onLog('info', 'Live Fork was cancelled.');
+      onConsole({
+        kind: 'notice',
+        title: 'Live Fork cancelled',
+        details: [{ label: 'Duration', value: formatDuration(Date.now() - startedAt) }],
+      });
+      return;
+    }
+    onLog('error', `Live Fork failed: ${err.message}`);
+    onConsole({
+      kind: 'error',
+      title: 'Live Fork failed',
       error: err.message,
       details: [{ label: 'Duration', value: formatDuration(Date.now() - startedAt) }],
     });

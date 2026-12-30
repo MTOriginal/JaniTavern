@@ -1930,6 +1930,262 @@ test('forwards the SillyTavern swipe context to /jani/edit for the matching alte
   }
 });
 
+test('forwards a synced message target to /jani/edit', async () => {
+  const editCalls = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false, sendNewChat: false }),
+    runPageEdit: async (args) => {
+      editCalls.push(args);
+      return {
+        text: args.text,
+        changed: true,
+        chatId: args.chatId,
+        messageId: args.messageId,
+        role: args.role,
+        alternativeIndex: 1,
+      };
+    },
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const edit = (body) => fetch(`${base}/jani/edit`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    const res = await edit({
+      text: 'Edited earlier message',
+      originalText: 'Earlier message',
+      swipeId: 0,
+      chatId: 'chat-7',
+      messageId: 115410967165,
+      role: 'user',
+    });
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.chatId, 'chat-7');
+    assert.equal(payload.messageId, '115410967165');
+    assert.equal(payload.role, 'user');
+    assert.equal(payload.alternativeIndex, 1);
+    assert.equal(editCalls.length, 1);
+    assert.equal(editCalls[0].chatId, 'chat-7');
+    assert.equal(editCalls[0].messageId, '115410967165');
+    assert.equal(editCalls[0].role, 'user');
+    assert.equal(editCalls[0].originalText, 'Earlier message');
+    assert.equal(editCalls[0].swipeId, 0);
+
+    const bad = await edit({ text: 'Bad role', messageId: '1', role: 'system' });
+    assert.equal(bad.status, 400);
+    assert.equal((await bad.json()).error.code, 'INVALID_MESSAGE_TARGET');
+    assert.equal(editCalls.length, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('deletes a synced user message through /jani/delete', async () => {
+  const deleteCalls = [];
+  const consoleEntries = [];
+  const logs = [];
+  let settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runPageDelete: async (args) => {
+      deleteCalls.push(args);
+      return { chatId: args.chatId, messageId: args.messageId, role: 'user', removedCount: 3, remainingCount: 2 };
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const del = (body) => fetch(`${base}/jani/delete`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    let res = await del({ chatId: 'chat-7', messageId: '123', role: 'user', originalText: 'Who goes there?' });
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.chatId, 'chat-7');
+    assert.equal(payload.messageId, '123');
+    assert.equal(payload.removedCount, 3);
+    assert.equal(payload.remainingCount, 2);
+    assert.equal(deleteCalls.length, 1);
+    assert.equal(deleteCalls[0].chatId, 'chat-7');
+    assert.equal(deleteCalls[0].messageId, '123');
+    assert.equal(deleteCalls[0].role, 'user');
+    assert.equal(deleteCalls[0].originalText, 'Who goes there?');
+    assert.ok(deleteCalls[0].signal);
+    assert.ok(logs.some((entry) => /Deleted JanitorAI user message 123 from SillyTavern/.test(entry.message)));
+    assert.equal(consoleEntries.find((entry) => entry.kind === 'delete')?.title, 'JanitorAI message deleted from SillyTavern');
+
+    res = await del({});
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_MESSAGE_TARGET');
+    res = await del({ messageId: '123', role: 'assistant' });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'NOT_USER_MESSAGE');
+    res = await fetch(`${base}/jani/delete`);
+    assert.equal(res.status, 405);
+
+    settings = { ...settings, sendNewChat: true };
+    res = await del({ messageId: '123', role: 'user' });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).error.code, 'OPEN_CHAT_DISABLED');
+    assert.equal(deleteCalls.length, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('forks a synced message through /jani/fork', async () => {
+  const forkCalls = [];
+  const consoleEntries = [];
+  const logs = [];
+  let settings = { apiKey: '', syncGenerationSettings: false, sendNewChat: false };
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => settings,
+    runPageFork: async (args) => {
+      forkCalls.push(args);
+      return { chatId: args.chatId, newChatId: 'chat-fork-9', messageId: args.messageId, role: args.role };
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const fork = (body) => fetch(`${base}/jani/fork`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    let res = await fork({ chatId: 'chat-7', messageId: '456', role: 'assistant', originalText: 'Welcome' });
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.chatId, 'chat-7');
+    assert.equal(payload.newChatId, 'chat-fork-9');
+    assert.equal(payload.messageId, '456');
+    assert.equal(payload.role, 'assistant');
+    assert.equal(forkCalls.length, 1);
+    assert.equal(forkCalls[0].chatId, 'chat-7');
+    assert.equal(forkCalls[0].messageId, '456');
+    assert.equal(forkCalls[0].role, 'assistant');
+    assert.equal(forkCalls[0].originalText, 'Welcome');
+    assert.ok(forkCalls[0].signal);
+    assert.ok(logs.some((entry) => /Forked JanitorAI message 456 into a new chat from SillyTavern \(new chat chat-fork-9\)/.test(entry.message)));
+    assert.equal(consoleEntries.find((entry) => entry.kind === 'fork')?.title, 'JanitorAI message forked into a new chat from SillyTavern');
+
+    res = await fork({});
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_MESSAGE_TARGET');
+    res = await fork({ messageId: '456', role: 'system' });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_MESSAGE_TARGET');
+    res = await fetch(`${base}/jani/fork`);
+    assert.equal(res.status, 405);
+
+    settings = { ...settings, sendNewChat: true };
+    res = await fork({ messageId: '456', role: 'assistant' });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).error.code, 'OPEN_CHAT_DISABLED');
+    assert.equal(forkCalls.length, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('opens the latest chat for a synced character through /jani/open-chat', async () => {
+  const openCalls = [];
+  const consoleEntries = [];
+  const logs = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false, sendNewChat: true }),
+    openCharacterChat: async (args) => {
+      openCalls.push(args);
+      return {
+        chatId: 'latest-1',
+        characterId: args.characterId,
+        characterName: 'Eri',
+        summary: 'Latest chat',
+        updatedAt: '2026-12-30T12:00:00.000Z',
+      };
+    },
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const open = (body) => fetch(`${base}/jani/open-chat`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    let res = await open({ characterId: 'char-9', characterName: 'Eri' });
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.chatId, 'latest-1');
+    assert.equal(payload.characterId, 'char-9');
+    assert.equal(payload.characterName, 'Eri');
+    assert.equal(payload.summary, 'Latest chat');
+    assert.equal(openCalls.length, 1);
+    assert.deepEqual(openCalls[0], { characterId: 'char-9', characterName: 'Eri', chatId: null });
+    assert.ok(logs.some((entry) => /Opened JanitorAI chat latest-1 for Eri from SillyTavern/.test(entry.message)));
+    assert.equal(consoleEntries.find((entry) => entry.kind === 'open-chat')?.title, 'JanitorAI chat page opened');
+
+    res = await open({});
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_CHARACTER_ID');
+    res = await open({ characterId: 'char-9', chatId: '  ' });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_CHAT_ID');
+    res = await fetch(`${base}/jani/open-chat`);
+    assert.equal(res.status, 405);
+    assert.equal(openCalls.length, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('reports live message and open-chat endpoints as unavailable when runners are missing', async () => {
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false, sendNewChat: false }),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (path, body) => fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    let res = await post('/jani/delete', { messageId: '1', role: 'user' });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'PAGE_DELETE_UNAVAILABLE');
+    res = await post('/jani/fork', { messageId: '1', role: 'assistant' });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'PAGE_FORK_UNAVAILABLE');
+    res = await post('/jani/open-chat', { characterId: 'char-9' });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'OPEN_CHAT_PAGE_UNAVAILABLE');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('moves between open-chat swipes through /jani/swipe', async () => {
   const navCalls = [];
   const consoleEntries = [];
