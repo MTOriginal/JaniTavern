@@ -947,14 +947,21 @@ export function createOpenAiServer({
             characterName: result?.characterName || '',
             summary: typeof result?.summary === 'string' ? result.summary : '',
             updatedAt: result?.updatedAt ?? null,
+            created: result?.created === true,
           };
-          onLog('info', `Opened JanitorAI chat ${payload.chatId ?? 'unknown'} for ${payload.characterName || 'character'} from SillyTavern.`);
+          onLog(
+            'info',
+            payload.created
+              ? `Created and opened new JanitorAI chat ${payload.chatId ?? 'unknown'} for ${payload.characterName || 'character'} from SillyTavern.`
+              : `Opened JanitorAI chat ${payload.chatId ?? 'unknown'} for ${payload.characterName || 'character'} from SillyTavern.`,
+          );
           onConsole({
             kind: 'open-chat',
             tone: 'ok',
             title: 'JanitorAI chat page opened',
             details: [
               { label: 'JanitorAI chat', value: payload.chatId ?? 'unknown' },
+              { label: 'Chat', value: payload.created ? 'New chat created' : 'Latest chat' },
               ...(payload.characterName ? [{ label: 'Bot', value: payload.characterName }] : []),
               { label: 'Source', value: 'Open Chat Page in JaniTavern Extra' },
             ],

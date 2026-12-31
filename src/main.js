@@ -813,9 +813,10 @@ function pageChatRegenerateScript() {
       );
       if (labelled) return labelled;
       if (lastGroupIsBot) return null;
-      const actionGroup = [...document.querySelectorAll('[class*="messageFooterActions"]')]
+      const actionGroups = [...document.querySelectorAll('[class*="messageFooterActions"]')]
         .map((group) => [...group.querySelectorAll('button[class*="footerActionButton"]')].filter((b) => visible(b) && !b.disabled))
-        .find((buttons) => buttons.length >= 1);
+        .filter((buttons) => buttons.length >= 1);
+      const actionGroup = actionGroups.at(-1) || null;
       return actionGroup ? actionGroup[0] : null;
     };
     const findNextAlternative = () =>
@@ -2931,28 +2932,51 @@ async function openJanitorCharacterChat({ characterId, characterName = '', chatI
   }
   let resolvedChatId = chatId != null && String(chatId).trim() ? String(chatId).trim() : null;
   let chatMeta = null;
+  let created = false;
   if (!resolvedChatId) {
     const listed = await listJanitorCharacterChats({ characterId: id });
     const chats = Array.isArray(listed?.chats) ? listed.chats.slice() : [];
     if (chats.length === 0) {
-      throw new BridgeError(`${characterName || 'That character'} has no JanitorAI chats to open.`, {
-        code: 'NO_CHATS',
-        status: 404,
-      });
-    }
-    const timestampOf = (chat) => {
-      for (const value of [chat?.updatedAt, chat?.createdAt]) {
-        const parsed = Date.parse(value || '');
-        if (Number.isFinite(parsed)) return parsed;
+      const livePersona = target?.chatId ? await resolvePagePersona(target).catch(() => ({
+        resolved: false,
+        personaId: target?.personaId ?? null,
+      })) : { resolved: false, personaId: null };
+      const selectedPersonaId = livePersona?.resolved ? livePersona.personaId : target?.personaId ?? null;
+      const personaIdForNewChat =
+        selectedPersonaId && selectedPersonaId !== 'profile' ? selectedPersonaId : undefined;
+      const createdChat = await client.createChat(id, { personaId: personaIdForNewChat });
+      const newChatId = createdChat?.id ?? createdChat?.chat?.id;
+      if (newChatId == null) {
+        throw new BridgeError('JanitorAI did not return a chat id for the new chat.', {
+          code: 'CHAT_NOT_CREATED',
+          status: 502,
+        });
       }
-      return 0;
-    };
-    if (chats.some((chat) => timestampOf(chat) > 0)) {
-      chats.sort((a, b) => timestampOf(b) - timestampOf(a));
+      resolvedChatId = String(newChatId);
+      created = true;
+      chatMeta = {
+        id: resolvedChatId,
+        characterId: id,
+        characterName: characterName || target?.characterName || '',
+        summary: typeof createdChat?.summary === 'string' ? createdChat.summary : '',
+        personaId: createdChat?.persona_id ?? personaIdForNewChat ?? null,
+        updatedAt: createdChat?.updated_at ?? createdChat?.created_at ?? null,
+      };
+    } else {
+      const timestampOf = (chat) => {
+        for (const value of [chat?.updatedAt, chat?.createdAt]) {
+          const parsed = Date.parse(value || '');
+          if (Number.isFinite(parsed)) return parsed;
+        }
+        return 0;
+      };
+      if (chats.some((chat) => timestampOf(chat) > 0)) {
+        chats.sort((a, b) => timestampOf(b) - timestampOf(a));
+      }
+      const latest = chats[0];
+      resolvedChatId = String(latest.id);
+      chatMeta = latest;
     }
-    const latest = chats[0];
-    resolvedChatId = String(latest.id);
-    chatMeta = latest;
   }
 
   let view = null;
@@ -2960,6 +2984,13 @@ async function openJanitorCharacterChat({ characterId, characterName = '', chatI
     view = await client.getChat(resolvedChatId);
   } catch (err) {
     log('warn', `Could not read JanitorAI chat ${resolvedChatId}: ${err.message}`);
+    if (created) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      view = await client.getChat(resolvedChatId).catch((retryErr) => {
+        log('warn', `Could not read new JanitorAI chat ${resolvedChatId}: ${retryErr.message}`);
+        return null;
+      });
+    }
   }
   if (!view?.chat) {
     throw new BridgeError('JanitorAI did not return that chat.', { code: 'CHAT_NOT_FOUND', status: 404 });
@@ -3001,6 +3032,7 @@ async function openJanitorCharacterChat({ characterId, characterName = '', chatI
     characterName: resolvedCharacterName,
     summary: typeof view.chat.summary === 'string' ? view.chat.summary : (chatMeta?.summary || ''),
     updatedAt: view.chat.updated_at ?? chatMeta?.updatedAt ?? null,
+    created,
   };
 }
 

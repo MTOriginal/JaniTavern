@@ -2140,10 +2140,13 @@ test('opens the latest chat for a synced character through /jani/open-chat', asy
     assert.equal(payload.characterId, 'char-9');
     assert.equal(payload.characterName, 'Eri');
     assert.equal(payload.summary, 'Latest chat');
+    assert.equal(payload.created, false);
     assert.equal(openCalls.length, 1);
     assert.deepEqual(openCalls[0], { characterId: 'char-9', characterName: 'Eri', chatId: null });
     assert.ok(logs.some((entry) => /Opened JanitorAI chat latest-1 for Eri from SillyTavern/.test(entry.message)));
-    assert.equal(consoleEntries.find((entry) => entry.kind === 'open-chat')?.title, 'JanitorAI chat page opened');
+    const openEntry = consoleEntries.find((entry) => entry.kind === 'open-chat');
+    assert.equal(openEntry?.title, 'JanitorAI chat page opened');
+    assert.equal(openEntry?.details.find((detail) => detail.label === 'Chat')?.value, 'Latest chat');
 
     res = await open({});
     assert.equal(res.status, 400);
@@ -2154,6 +2157,45 @@ test('opens the latest chat for a synced character through /jani/open-chat', asy
     res = await fetch(`${base}/jani/open-chat`);
     assert.equal(res.status, 405);
     assert.equal(openCalls.length, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('reports a newly created chat through /jani/open-chat', async () => {
+  const consoleEntries = [];
+  const logs = [];
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false, sendNewChat: true }),
+    openCharacterChat: async (args) => ({
+      chatId: 'new-1',
+      characterId: args.characterId,
+      characterName: 'Eri',
+      summary: '',
+      updatedAt: null,
+      created: true,
+    }),
+    onLog: (level, message) => logs.push({ level, message }),
+    onConsole: (entry) => consoleEntries.push(entry),
+  });
+  await listenForTest(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const res = await fetch(`${base}/jani/open-chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ characterId: 'char-9', characterName: 'Eri' }),
+    });
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.chatId, 'new-1');
+    assert.equal(payload.created, true);
+    assert.ok(logs.some((entry) => /Created and opened new JanitorAI chat new-1 for Eri from SillyTavern/.test(entry.message)));
+    const openEntry = consoleEntries.find((entry) => entry.kind === 'open-chat');
+    assert.equal(openEntry?.title, 'JanitorAI chat page opened');
+    assert.equal(openEntry?.details.find((detail) => detail.label === 'Chat')?.value, 'New chat created');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
