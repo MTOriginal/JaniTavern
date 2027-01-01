@@ -68,6 +68,20 @@ body {
   line-height: 1.15;
 }
 
+.masthead .app-version {
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  letter-spacing: 0;
+  vertical-align: baseline;
+  white-space: nowrap;
+}
+
+.masthead .app-version:empty {
+  display: none;
+}
+
 .purpose {
   margin: 6px 0 0;
   color: var(--ink-muted);

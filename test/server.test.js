@@ -2814,6 +2814,119 @@ test('reports /jani/chats/list as unavailable when no chat lister is configured'
   });
 });
 
+test('lists JanitorAI personas and selects a persona through the persona endpoints', async () => {
+  const selected = [];
+  const personas = [
+    { id: 'persona-1', name: 'Kit', description: 'Violet hair', avatarUrl: 'https://example.test/kit.png' },
+    { id: 'persona-2', name: 'Nino', description: 'Silver eyes', avatarUrl: '' },
+  ];
+  await withServer(
+    async () => ({ content: 'x', finishReason: 'stop' }),
+    {},
+    async ({ base }) => {
+      const list = await fetch(`${base}/jani/personas`);
+      assert.equal(list.status, 200);
+      assert.deepEqual(await list.json(), {
+        ok: true,
+        personas,
+        activePersonaId: 'persona-1',
+        selectedPersonaId: null,
+      });
+
+      for (const body of [
+        { personaId: 'persona-2' },
+        { personaId: 'persona-2', chatId: 'chat-7' },
+        { personaId: null, chatId: null },
+      ]) {
+        const res = await fetch(`${base}/jani/personas/select`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 200);
+        assert.equal((await res.json()).ok, true);
+      }
+      assert.deepEqual(selected, [
+        { personaId: 'persona-2', chatId: null },
+        { personaId: 'persona-2', chatId: 'chat-7' },
+        { personaId: null, chatId: null },
+      ]);
+    },
+    {
+      listPersonas: async () => ({
+        personas,
+        activePersonaId: 'persona-1',
+        selectedPersonaId: null,
+      }),
+      selectPersona: async (options) => {
+        selected.push(options);
+        return { personaId: options.personaId, chatId: options.chatId, applied: false };
+      },
+    },
+  );
+});
+
+test('validates persona requests and reports missing persona support', async () => {
+  const selectCalls = [];
+  await withServer(
+    async () => ({ content: 'x', finishReason: 'stop' }),
+    {},
+    async ({ base }) => {
+      for (const body of [
+        { personaId: { id: 'bad' } },
+        { personaId: 'persona-1', chatId: '' },
+        { personaId: 'persona-1', chatId: 42 },
+      ]) {
+        const res = await fetch(`${base}/jani/personas/select`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 400);
+      }
+      let res = await fetch(`${base}/jani/personas/select`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify([]),
+      });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error.code, 'INVALID_PERSONA_REQUEST');
+      res = await fetch(`${base}/jani/personas`, { method: 'POST' });
+      assert.equal(res.status, 405);
+      res = await fetch(`${base}/jani/personas/select`);
+      assert.equal(res.status, 405);
+      assert.equal(selectCalls.length, 0);
+    },
+    {
+      listPersonas: async () => ({ personas: [] }),
+      selectPersona: async (options) => {
+        selectCalls.push(options);
+        return { personaId: options.personaId };
+      },
+    },
+  );
+
+  const server = createOpenAiServer({
+    bridge: { generate: async () => ({ content: 'unused', finishReason: 'stop' }) },
+    getSettings: () => ({ apiKey: '', syncGenerationSettings: false }),
+  });
+  await listenForTest(server);
+  try {
+    let res = await fetch(`http://127.0.0.1:${server.address().port}/jani/personas`);
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'PERSONA_SYNC_UNAVAILABLE');
+    res = await fetch(`http://127.0.0.1:${server.address().port}/jani/personas/select`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ personaId: 'persona-1' }),
+    });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'PERSONA_SYNC_UNAVAILABLE');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('protects /jani/new-chat and /jani/import-current-chat from LAN without the API key', async () => {
   let settings = { apiKey: 'secret-token', allowLan: true, syncGenerationSettings: false };
   let calls = 0;

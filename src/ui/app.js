@@ -1,6 +1,7 @@
 const api = window.janitavern;
 
 const els = {
+  appVersion: document.getElementById('app-version'),
   purpose: document.getElementById('purpose'),
   openSettings: document.getElementById('open-settings'),
   settingsDialog: document.getElementById('settings-dialog'),
@@ -265,8 +266,15 @@ function syncSettingsForm(state, force = false) {
   updateRedirectAvailability();
 }
 
+function renderVersion(state) {
+  if (!els.appVersion) return;
+  const version = typeof state?.version === 'string' ? state.version.trim() : '';
+  els.appVersion.textContent = version ? `v${version}` : '';
+}
+
 function render(state) {
   lastState = state;
+  renderVersion(state);
   renderPurpose(state);
   renderAccount(state);
   renderTarget(state);

@@ -379,6 +379,8 @@ export function createOpenAiServer({
   getCharacterScan = null,
   getCharacterCache = null,
   getEffectiveSettings = null,
+  listPersonas = null,
+  selectPersona = null,
 }) {
   const openChatState = { regenerateArmedAt: 0, continueArmedAt: 0 };
   const server = http.createServer(async (req, res) => {
@@ -846,6 +848,84 @@ export function createOpenAiServer({
           return;
         }
         await handleSwipeNavigation(req, res, { direction, runPageSwipeNav, queue, onLog, onConsole });
+        return;
+      }
+
+      if (url.pathname === '/jani/personas') {
+        const denied = checkExtensionAccess(req, getSettings());
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'GET') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/personas.`, { code: 'method_not_allowed' });
+          return;
+        }
+        if (typeof listPersonas !== 'function') {
+          sendApiError(res, 503, 'Persona sync is not available. Restart JaniTavern before using Persona Management.', {
+            code: 'PERSONA_SYNC_UNAVAILABLE',
+          });
+          return;
+        }
+        try {
+          const result = await listPersonas();
+          sendJson(res, 200, { ok: true, ...(result || {}) });
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          onLog('error', `Persona sync failed: ${payload.message}`);
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+        }
+        return;
+      }
+
+      if (url.pathname === '/jani/personas/select') {
+        const denied = checkExtensionAccess(req, getSettings());
+        if (denied) {
+          sendApiError(res, denied.status, denied.message, { code: denied.code });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendApiError(res, 405, `Method ${req.method} is not allowed for /jani/personas/select.`, { code: 'method_not_allowed' });
+          return;
+        }
+        if (typeof selectPersona !== 'function') {
+          sendApiError(res, 503, 'Persona selection is not available. Restart JaniTavern before using Persona Management.', {
+            code: 'PERSONA_SYNC_UNAVAILABLE',
+          });
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+          return;
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendApiError(res, 400, 'Request body must be a JSON object.', { code: 'INVALID_PERSONA_REQUEST' });
+          return;
+        }
+        const hasPersonaId = body.personaId !== undefined && body.personaId !== null;
+        if (hasPersonaId && typeof body.personaId !== 'string' && typeof body.personaId !== 'number') {
+          sendApiError(res, 400, 'personaId must be a string or null.', { code: 'INVALID_PERSONA_ID' });
+          return;
+        }
+        if (body.chatId !== undefined && body.chatId !== null && (typeof body.chatId !== 'string' || !body.chatId.trim())) {
+          sendApiError(res, 400, 'chatId must be a non-empty string when provided.', { code: 'INVALID_CHAT_ID' });
+          return;
+        }
+        try {
+          const result = await selectPersona({
+            personaId: body.personaId ?? null,
+            chatId: body.chatId ?? null,
+          });
+          sendJson(res, 200, { ok: true, ...(result || {}) });
+        } catch (err) {
+          const payload = publicErrorPayload(err);
+          onLog('error', `Persona selection failed: ${payload.message}`);
+          sendApiError(res, errorStatus(err), payload.message, { type: payload.type, code: payload.code });
+        }
         return;
       }
 

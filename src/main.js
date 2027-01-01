@@ -48,6 +48,14 @@ let auth = null;
 let account = null;
 let accountToken = null;
 let target = null;
+let personaSelection = {
+  active: false,
+  personaId: null,
+  chatId: null,
+  applied: false,
+  appliedChatId: null,
+  appliedPersonaId: null,
+};
 let pendingChatLookup = null;
 let pendingChatNavigation = null;
 let logs = [];
@@ -105,6 +113,7 @@ function localGenerationSettings(settings) {
 function stateSnapshot() {
   const settings = settingsStore.get();
   return {
+    version: app.getVersion(),
     account: auth?.accessToken
       ? {
           signedIn: true,
@@ -339,7 +348,163 @@ function liveUpdateGenerationScript(patch) {
   })()`;
 }
 
-async function resolvePagePersona(pageTarget) {
+function normalizePersonaSelectionId(value) {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim();
+  if (!text || text === 'profile' || text === 'null' || text === 'undefined') return null;
+  return text;
+}
+
+function normalizeJanitorPersona(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = raw.id == null ? '' : String(raw.id).trim();
+  if (!id) return null;
+  const name = String(raw.name ?? '').trim() || 'Unnamed persona';
+  const appearance = typeof raw.appearance === 'string'
+    ? raw.appearance
+    : (typeof raw.description === 'string' ? raw.description : '');
+  const avatar = typeof raw.avatar === 'string' ? raw.avatar.trim() : '';
+  const buildAvatarUrl = (value) => {
+    if (!value) return '';
+    if (/^https?:\/\//i.test(value)) return value;
+    if (value.startsWith('/avatars/')) return `https://ella.janitorai.com${value}`;
+    return `https://ella.janitorai.com/avatars/${value.replace(/^\/+/, '')}`;
+  };
+  const avatarUrl = typeof raw.avatarUrl === 'string' && raw.avatarUrl
+    ? raw.avatarUrl
+    : buildAvatarUrl(avatar);
+  return {
+    id,
+    name,
+    description: appearance,
+    appearance,
+    avatar,
+    avatarUrl,
+    pronouns: raw.pronouns ?? null,
+  };
+}
+
+function setOpenPagePersonaScript(personaId, chatId = null) {
+  const wantedPersona = normalizePersonaSelectionId(personaId);
+  const wantedChat = chatId == null ? null : String(chatId);
+  return `(async () => {
+    const wantedPersona = ${JSON.stringify(wantedPersona)};
+    const wantedChat = ${JSON.stringify(wantedChat)};
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    ${findReactStoreScript()}
+    const normalizeId = (value) => {
+      const rawValue = value && typeof value === 'object' ? (value.id ?? value.personaId ?? null) : value;
+      if (rawValue === null || rawValue === undefined) return null;
+      const text = String(rawValue).trim();
+      if (!text || text === 'profile' || text === 'undefined' || text === 'null') return null;
+      return text;
+    };
+    const stores = findStores();
+    const chatStore = stores.chatStore;
+    if (!chatStore || chatStore.chatInfo?.chat?.id == null) {
+      return { ok: false, code: 'NO_CHAT', message: 'The JanitorAI chat is not ready yet. Wait for it to finish loading, then try again.' };
+    }
+    const chatId = String(chatStore.chatInfo.chat.id);
+    if (wantedChat && chatId !== wantedChat) {
+      return { ok: false, code: 'CHAT_MISMATCH', chatId, message: 'The JanitorAI window is showing a different chat.' };
+    }
+    const readCurrent = () => {
+      if ('composerPersonaId' in chatStore) return normalizeId(chatStore.composerPersonaId);
+      if (typeof chatStore.composerPersonaId !== 'undefined') return normalizeId(chatStore.composerPersonaId);
+      return normalizeId(chatStore.activePersona?.id ?? chatStore.chatInfo?.chat?.persona_id ?? null);
+    };
+    const initial = readCurrent();
+    if (initial === wantedPersona) {
+      return { ok: true, chatId, personaId: initial, changed: false };
+    }
+    const collectPersonas = () => {
+      const lists = [
+        chatStore.userPersonaStore?.personas,
+        stores.userStore?.personas,
+        chatStore.personas,
+        chatStore.chatInfo?.personas,
+        chatStore.sourceSnapshot?.personas,
+      ];
+      const result = [];
+      const seen = new Set();
+      for (const list of lists) {
+        if (!Array.isArray(list)) continue;
+        for (const persona of list) {
+          if (!persona || typeof persona !== 'object') continue;
+          const id = normalizeId(persona.id ?? persona._sourcePersonaId ?? null);
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          result.push({ ...persona, id });
+        }
+      }
+      return result;
+    };
+    const findPersona = (id) => {
+      if (!id) return null;
+      const activeId = normalizeId(chatStore.activePersona?.id ?? null);
+      if (activeId === id && chatStore.activePersona && typeof chatStore.activePersona === 'object') {
+        return { ...chatStore.activePersona, id };
+      }
+      return collectPersonas().find((persona) => persona.id === id) || null;
+    };
+    let persona = null;
+    if (wantedPersona) {
+      const deadline = Date.now() + 2000;
+      while (!persona && Date.now() < deadline) {
+        persona = findPersona(wantedPersona);
+        if (!persona) await sleep(80);
+      }
+      if (!persona) {
+        return {
+          ok: false,
+          code: 'PERSONA_NOT_FOUND',
+          chatId,
+          message: 'JanitorAI does not have that persona available on the open page. Open JanitorAI once to let its persona list load, then try again.',
+        };
+      }
+    }
+    const setter = chatStore.setActivePersona;
+    const directSet = (value) => {
+      try {
+        chatStore.activePersona = value;
+        chatStore.choseProfile = value === null;
+      } catch {}
+    };
+    const apply = async () => {
+      if (typeof setter === 'function') {
+        try {
+          await setter.call(chatStore, persona);
+          return;
+        } catch {}
+      }
+      directSet(persona);
+    };
+    await apply();
+    for (let i = 0; i < 20; i += 1) {
+      if (readCurrent() === wantedPersona) {
+        return { ok: true, chatId, personaId: readCurrent(), changed: true };
+      }
+      if (i === 8) await apply();
+      await sleep(50);
+    }
+    directSet(persona);
+    await sleep(100);
+    const finalPersona = readCurrent();
+    if (finalPersona === wantedPersona) {
+      return { ok: true, chatId, personaId: finalPersona, changed: true };
+    }
+    return {
+      ok: false,
+      code: 'PERSONA_SET_FAILED',
+      chatId,
+      currentPersonaId: finalPersona,
+      message: 'JanitorAI did not change the composer persona.',
+    };
+  })()`;
+}
+
+async function readOpenPagePersona(chatId = null) {
+  const wantedChat = chatId == null ? null : String(chatId);
   for (const contents of liveJanitorContents()) {
     let url;
     try {
@@ -349,16 +514,169 @@ async function resolvePagePersona(pageTarget) {
     }
     if (!url.origin.startsWith(ORIGIN)) continue;
     const match = url.pathname.match(/^\/chats\/([^/]+)\/?$/);
-    if (!match || decodeURIComponent(match[1]) !== String(pageTarget.chatId)) continue;
+    if (!match) continue;
+    const pageChatId = decodeURIComponent(match[1]);
+    if (wantedChat && pageChatId !== wantedChat) continue;
     const result = await contents.executeJavaScript(READ_ACTIVE_PERSONA_SCRIPT, false).catch(() => null);
-    if (!result?.ok || result.chatId !== String(pageTarget.chatId)) continue;
-    const personaId = result.personaId ?? null;
-    if (target?.chatId === pageTarget.chatId && target.personaId !== personaId) {
-      target = { ...target, personaId };
-    }
-    return { resolved: true, personaId };
+    if (!result?.ok || !result.chatId) continue;
+    if (wantedChat && result.chatId !== wantedChat) continue;
+    return { resolved: true, chatId: String(result.chatId), personaId: result.personaId ?? null };
   }
-  return { resolved: false, personaId: pageTarget.personaId ?? null };
+  return { resolved: false, chatId: wantedChat, personaId: null };
+}
+
+async function applyPersonaToOpenPages(personaId, chatId = null) {
+  const wantedChat = chatId == null ? null : String(chatId);
+  const results = [];
+  for (const contents of liveJanitorContents()) {
+    let url;
+    try {
+      url = new URL(contents.getURL());
+    } catch {
+      continue;
+    }
+    if (!url.origin.startsWith(ORIGIN)) continue;
+    const match = url.pathname.match(/^\/chats\/([^/]+)\/?$/);
+    if (!match) continue;
+    const pageChatId = decodeURIComponent(match[1]);
+    if (wantedChat && pageChatId !== wantedChat) continue;
+    const result = await contents
+      .executeJavaScript(setOpenPagePersonaScript(personaId, pageChatId), false)
+      .catch((err) => ({ ok: false, code: 'PAGE_SCRIPT_ERROR', message: String(err?.message || err) }));
+    results.push({ pageChatId, result });
+    if (result?.ok) return { applied: true, result };
+  }
+  return { applied: false, result: results[0]?.result ?? null };
+}
+
+async function applyPersonaToOpenChatWithRetry(personaId, chatId, timeoutMs = 5000) {
+  const wantedChat = chatId == null ? null : String(chatId);
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    const outcome = await applyPersonaToOpenPages(personaId, wantedChat).catch(() => ({ applied: false, result: null }));
+    last = outcome;
+    if (outcome?.applied) return outcome;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  return last ?? { applied: false, result: null };
+}
+
+async function listJanitorPersonas() {
+  const rawPersonas = await client.getPersonas();
+  const personas = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(rawPersonas) ? rawPersonas : []) {
+    const persona = normalizeJanitorPersona(raw);
+    if (!persona || seen.has(persona.id)) continue;
+    seen.add(persona.id);
+    personas.push(persona);
+  }
+  const live = target?.chatId ? await readOpenPagePersona(target.chatId) : { resolved: false, personaId: null };
+  const activePersonaId = personaSelection.active
+    ? personaSelection.personaId
+    : (live?.resolved ? live.personaId : (target?.personaId ?? null));
+  return {
+    personas,
+    activePersonaId: activePersonaId ?? null,
+    selectedPersonaId: personaSelection.active ? personaSelection.personaId : null,
+  };
+}
+
+async function selectJanitorPersona({ personaId = null, chatId = null } = {}) {
+  const normalizedPersonaId = normalizePersonaSelectionId(personaId);
+  const normalizedChatId = chatId == null || !String(chatId).trim() ? null : String(chatId).trim();
+  personaSelection = {
+    active: true,
+    personaId: normalizedPersonaId,
+    chatId: normalizedChatId,
+    applied: false,
+    appliedChatId: null,
+    appliedPersonaId: null,
+  };
+  if (target && normalizedChatId && String(target.chatId) === normalizedChatId && target.personaId !== normalizedPersonaId) {
+    target = { ...target, personaId: normalizedPersonaId };
+    broadcastState();
+  }
+  let applied = false;
+  if (normalizedChatId) {
+    const outcome = await applyPersonaToOpenPages(normalizedPersonaId, normalizedChatId).catch(() => ({ applied: false }));
+    applied = Boolean(outcome?.applied);
+    if (applied) {
+      personaSelection.applied = true;
+      personaSelection.appliedChatId = normalizedChatId;
+      personaSelection.appliedPersonaId = normalizedPersonaId;
+    }
+  }
+  log(
+    'info',
+    `Persona ${normalizedPersonaId ? `#${normalizedPersonaId}` : 'profile'} selected from SillyTavern${normalizedChatId ? ` for JanitorAI chat ${normalizedChatId}` : ''}.`,
+  );
+  return { ok: true, personaId: normalizedPersonaId, chatId: normalizedChatId, applied };
+}
+
+async function applyPendingPersonaOverride(chatId) {
+  if (!personaSelection.active || !personaSelection.chatId) return false;
+  const id = chatId == null ? '' : String(chatId);
+  if (!id) return false;
+  if (String(personaSelection.chatId) !== id) return false;
+  if (personaSelection.applied
+    && personaSelection.appliedChatId === id
+    && personaSelection.appliedPersonaId === personaSelection.personaId) {
+    return true;
+  }
+  const outcome = await applyPersonaToOpenChatWithRetry(personaSelection.personaId, id).catch(() => ({ applied: false }));
+  if (outcome?.applied) {
+    personaSelection.applied = true;
+    personaSelection.appliedChatId = id;
+    personaSelection.appliedPersonaId = personaSelection.personaId;
+    if (target?.chatId === id && target.personaId !== personaSelection.personaId) {
+      target = { ...target, personaId: personaSelection.personaId };
+      broadcastState();
+    }
+    return true;
+  }
+  return false;
+}
+
+async function resolvePagePersona(pageTarget) {
+  const targetChatId = pageTarget?.chatId == null ? null : String(pageTarget.chatId);
+  const live = targetChatId ? await readOpenPagePersona(targetChatId) : { resolved: false, personaId: null };
+  if (personaSelection.active) {
+    const overrideChatId = personaSelection.chatId == null ? null : String(personaSelection.chatId);
+    const appliesToChat = overrideChatId !== null && targetChatId !== null && overrideChatId === targetChatId;
+    if (appliesToChat && live?.resolved) {
+      const livePersonaId = live.personaId ?? null;
+      const knownApplied = personaSelection.applied
+        && personaSelection.appliedChatId === targetChatId
+        && personaSelection.appliedPersonaId === personaSelection.personaId;
+      if (knownApplied && livePersonaId !== personaSelection.personaId) {
+        personaSelection.personaId = livePersonaId;
+        personaSelection.appliedPersonaId = livePersonaId;
+        if (target?.chatId === targetChatId) target = { ...target, personaId: livePersonaId };
+        log('info', `Using the JanitorAI page persona ${livePersonaId ?? 'profile'} for new chats.`);
+      } else if (!knownApplied && livePersonaId !== personaSelection.personaId) {
+        const outcome = await applyPersonaToOpenPages(personaSelection.personaId, targetChatId).catch(() => ({ applied: false }));
+        if (outcome?.applied) {
+          personaSelection.applied = true;
+          personaSelection.appliedChatId = targetChatId;
+          personaSelection.appliedPersonaId = personaSelection.personaId;
+        }
+      }
+    }
+    if (appliesToChat && target?.chatId === targetChatId && target.personaId !== personaSelection.personaId) {
+      target = { ...target, personaId: personaSelection.personaId };
+    }
+    return { resolved: true, personaId: personaSelection.personaId, source: 'selection' };
+  }
+  if (live?.resolved) {
+    const livePersonaId = live.personaId ?? null;
+    if (target?.chatId === targetChatId && target.personaId !== livePersonaId) {
+      target = { ...target, personaId: livePersonaId };
+    }
+    return { resolved: true, personaId: livePersonaId };
+  }
+  return { resolved: false, personaId: pageTarget?.personaId ?? null };
 }
 
 async function readBrowserSession() {
@@ -1407,6 +1725,96 @@ function pageMessageTargetHelpersScript() {
       return null;
     };
     const messageButtonLabel = (button) => String((button?.getAttribute('aria-label') || '') + ' ' + (button?.getAttribute('title') || '')).trim();
+    const nextAnimationFrame = () => new Promise((resolve) => {
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => resolve());
+      else setTimeout(resolve, 16);
+    });
+    const waitForMessageDisplayWrapper = async (messageId, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      let wrapper = findMessageDisplayWrapper(messageId);
+      while (!wrapper && Date.now() < deadline) {
+        await sleep(80);
+        wrapper = findMessageDisplayWrapper(messageId);
+      }
+      return wrapper;
+    };
+    const getMessageScrollContainer = (wrapper) => {
+      let node = wrapper?.parentElement ?? null;
+      while (node && node !== document.body && node !== document.documentElement) {
+        const style = typeof getComputedStyle === 'function' ? getComputedStyle(node) : null;
+        const overflowY = String(style?.overflowY || '');
+        if (/(auto|scroll|overlay)/.test(overflowY) && node.scrollHeight > node.clientHeight + 1) return node;
+        node = node.parentElement;
+      }
+      return null;
+    };
+    const bringMessageIntoView = async (wrapper, targetMessageId = null) => {
+      if (!wrapper) return false;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const current = (targetMessageId !== null && targetMessageId !== undefined)
+          ? (findMessageDisplayWrapper(targetMessageId) || wrapper)
+          : wrapper;
+        let rect = current.getBoundingClientRect();
+        let container = getMessageScrollContainer(current);
+        const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 0;
+        if (container) {
+          const containerRect = container.getBoundingClientRect();
+          const outsideContainer = rect.top < containerRect.top || rect.bottom > containerRect.bottom;
+          if (outsideContainer) {
+            const delta = (rect.top - containerRect.top) - (containerRect.height - rect.height) / 2;
+            try {
+              container.scrollTop = Math.max(0, container.scrollTop + delta);
+            } catch {}
+          }
+        }
+        try {
+          current.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        } catch {
+          try { current.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch {}
+        }
+        await nextAnimationFrame();
+        await nextAnimationFrame();
+        await sleep(120);
+        const after = (targetMessageId !== null && targetMessageId !== undefined)
+          ? (findMessageDisplayWrapper(targetMessageId) || current)
+          : current;
+        rect = after.getBoundingClientRect();
+        container = getMessageScrollContainer(after);
+        const height = window.innerHeight || document.documentElement?.clientHeight || 0;
+        const visibleInViewport = rect.height > 0 && rect.bottom > 0 && rect.top < height;
+        if (!container) {
+          if (visibleInViewport) return true;
+        } else {
+          const containerRect = container.getBoundingClientRect();
+          const visibleInContainer = rect.bottom > containerRect.top && rect.top < containerRect.bottom;
+          if (visibleInViewport && visibleInContainer) return true;
+        }
+      }
+      return true;
+    };
+    const hoverMessageElement = async (element) => {
+      if (!element) return;
+      const rect = element.getBoundingClientRect();
+      const clientX = rect.left + Math.max(1, rect.width / 2);
+      const clientY = rect.top + Math.max(1, Math.min(rect.height / 2, 24));
+      const events = [
+        ['pointerover', true],
+        ['pointerenter', false],
+        ['mouseover', true],
+        ['mouseenter', false],
+        ['mousemove', true],
+      ];
+      for (const [type, bubbles] of events) {
+        try {
+          if (type.startsWith('pointer') && typeof PointerEvent === 'function') {
+            element.dispatchEvent(new PointerEvent(type, { bubbles, clientX, clientY, pointerType: 'mouse', view: window }));
+          } else {
+            element.dispatchEvent(new MouseEvent(type, { bubbles, clientX, clientY, view: window }));
+          }
+        } catch {}
+      }
+      await sleep(160);
+    };
   `;
 }
 
@@ -1613,16 +2021,22 @@ function pageDeleteMessageScript({ chatId = null, messageId = null, role = null,
     if (target.is_bot !== false) {
       return { ok: false, code: 'NOT_USER_MESSAGE', message: 'Live Delete only works on JanitorAI user messages.' };
     }
-    const wrapper = findMessageDisplayWrapper(target.id);
+    let wrapper = await waitForMessageDisplayWrapper(target.id);
     if (!wrapper) {
       return { ok: false, code: 'MESSAGE_NOT_RENDERED', message: 'Could not find the synced message on the JanitorAI page. Scroll to it in the JanitorAI window and try again.' };
     }
-    if (typeof wrapper.scrollIntoView === 'function') {
-      try { wrapper.scrollIntoView({ block: 'center' }); } catch {}
-      await sleep(120);
+    await bringMessageIntoView(wrapper, target.id);
+    await hoverMessageElement(wrapper);
+    let deleteButton = null;
+    const controlsDeadline = Date.now() + 4000;
+    while (!deleteButton && Date.now() < controlsDeadline) {
+      wrapper = findMessageDisplayWrapper(target.id) || wrapper;
+      await bringMessageIntoView(wrapper, target.id);
+      await hoverMessageElement(wrapper);
+      const controls = wrapper.querySelector('[class*="messageControls"]') || wrapper;
+      deleteButton = [...controls.querySelectorAll('button')].find((b) => visible(b) && !b.disabled && /delete/i.test(messageButtonLabel(b))) || null;
+      if (!deleteButton) await sleep(100);
     }
-    const controls = wrapper.querySelector('[class*="messageControls"]') || wrapper;
-    const deleteButton = [...controls.querySelectorAll('button')].find((b) => !b.disabled && /delete/i.test(messageButtonLabel(b)));
     if (!deleteButton) {
       return { ok: false, code: 'NO_DELETE_CONTROL', message: 'Could not find the Delete button on the synced JanitorAI user message. Scroll to it in the JanitorAI window and try again.' };
     }
@@ -1710,15 +2124,22 @@ function pageForkMessageScript({ chatId = null, messageId = null, role = null, o
     const resolved = resolveMessageTarget(flat, preferred);
     if (!resolved.ok) return resolved;
     const target = resolved.message;
-    const wrapper = findMessageDisplayWrapper(target.id);
+    let wrapper = await waitForMessageDisplayWrapper(target.id);
     if (!wrapper) {
       return { ok: false, code: 'MESSAGE_NOT_RENDERED', message: 'Could not find the synced message on the JanitorAI page. Scroll to it in the JanitorAI window and try again.' };
     }
-    if (typeof wrapper.scrollIntoView === 'function') {
-      try { wrapper.scrollIntoView({ block: 'center' }); } catch {}
-      await sleep(120);
+    await bringMessageIntoView(wrapper, target.id);
+    await hoverMessageElement(wrapper);
+    let moreButton = null;
+    const moreDeadline = Date.now() + 4000;
+    while (!moreButton && Date.now() < moreDeadline) {
+      wrapper = findMessageDisplayWrapper(target.id) || wrapper;
+      await bringMessageIntoView(wrapper, target.id);
+      await hoverMessageElement(wrapper);
+      const controls = wrapper.querySelector('[class*="messageControls"]') || wrapper;
+      moreButton = [...controls.querySelectorAll('button')].find((b) => visible(b) && !b.disabled && /more/i.test(messageButtonLabel(b))) || null;
+      if (!moreButton) await sleep(100);
     }
-    const moreButton = [...wrapper.querySelectorAll('button')].find((b) => !b.disabled && /more/i.test(messageButtonLabel(b)));
     if (!moreButton) {
       return { ok: false, code: 'NO_MORE_CONTROL', message: 'Could not find the message actions menu on the synced JanitorAI message. Scroll to it in the JanitorAI window and try again.' };
     }
@@ -2711,7 +3132,10 @@ async function onJanitorNavigate(urlString) {
   if (!match) return;
   const chatId = decodeURIComponent(match[1]);
   if (!chatId || chatId.startsWith('preview_')) return;
-  if (target?.chatId === chatId && target.characterId) return;
+  if (target?.chatId === chatId && target.characterId) {
+    applyPendingPersonaOverride(chatId).catch((err) => log('warn', `Could not sync the persona for JanitorAI chat ${chatId}: ${err.message}`));
+    return;
+  }
   if (pendingChatLookup === chatId) return;
   pendingChatLookup = chatId;
   try {
@@ -2728,6 +3152,7 @@ async function onJanitorNavigate(urlString) {
     };
     log('info', `Active chat: ${target.characterName || 'JanitorAI character'} (chat ${target.chatId}).`);
     broadcastState();
+    applyPendingPersonaOverride(target.chatId).catch((err) => log('warn', `Could not sync the persona for JanitorAI chat ${target.chatId}: ${err.message}`));
   } catch (err) {
     log('warn', `Could not read chat ${chatId}: ${err.message}`);
   } finally {
@@ -2881,6 +3306,7 @@ async function getJanitorChatTranscript({ chatId } = {}) {
     characterName: String(view.character?.name || chat.character_name || target?.characterName || ''),
     summary: typeof chat.summary === 'string' ? chat.summary : '',
     isPublic: Boolean(chat.is_public),
+    personaId: chat.persona_id ?? null,
     updatedAt: typeof chat.updated_at === 'string' ? chat.updated_at : null,
     messages: collectTranscriptMessages(view, { activeSwipe }),
   };
@@ -3026,6 +3452,9 @@ async function openJanitorCharacterChat({ characterId, characterName = '', chatI
       log('warn', `Continuing while JanitorAI chat ${actualChatId} loads: ${err.message}`);
     });
   }
+  await applyPendingPersonaOverride(actualChatId).catch((err) => {
+    log('warn', `Could not sync the persona for JanitorAI chat ${actualChatId}: ${err.message}`);
+  });
   return {
     chatId: actualChatId,
     characterId: viewCharacterId == null ? id : String(viewCharacterId),
@@ -3184,6 +3613,8 @@ async function startServer() {
     getCharacterScan: (jobId) => characterScans.get(jobId),
     getCharacterCache: () => characterCache?.summary() ?? { count: 0, updatedAt: null, characters: [] },
     getEffectiveSettings: () => ({ ...effectiveAccount }),
+    listPersonas: listJanitorPersonas,
+    selectPersona: selectJanitorPersona,
   });
   try {
     await new Promise((resolve, reject) => {
