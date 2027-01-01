@@ -525,6 +525,19 @@ async function readOpenPagePersona(chatId = null) {
   return { resolved: false, chatId: wantedChat, personaId: null };
 }
 
+function hasLiveJanitorChatContents(chatId) {
+  const wantedChat = String(chatId);
+  for (const contents of liveJanitorContents()) {
+    try {
+      const url = new URL(contents.getURL());
+      if (!url.origin.startsWith(ORIGIN)) continue;
+      const match = url.pathname.match(/^\/chats\/([^/]+)\/?$/);
+      if (match && decodeURIComponent(match[1]) === wantedChat) return true;
+    } catch {}
+  }
+  return false;
+}
+
 async function applyPersonaToOpenPages(personaId, chatId = null) {
   const wantedChat = chatId == null ? null : String(chatId);
   const results = [];
@@ -600,7 +613,10 @@ async function selectJanitorPersona({ personaId = null, chatId = null } = {}) {
   }
   let applied = false;
   if (normalizedChatId) {
-    const outcome = await applyPersonaToOpenPages(normalizedPersonaId, normalizedChatId).catch(() => ({ applied: false }));
+    let outcome = await applyPersonaToOpenPages(normalizedPersonaId, normalizedChatId).catch(() => ({ applied: false }));
+    if (!outcome?.applied && hasLiveJanitorChatContents(normalizedChatId)) {
+      outcome = await applyPersonaToOpenChatWithRetry(normalizedPersonaId, normalizedChatId, 5000).catch(() => ({ applied: false }));
+    }
     applied = Boolean(outcome?.applied);
     if (applied) {
       personaSelection.applied = true;
@@ -2136,8 +2152,7 @@ function pageForkMessageScript({ chatId = null, messageId = null, role = null, o
       wrapper = findMessageDisplayWrapper(target.id) || wrapper;
       await bringMessageIntoView(wrapper, target.id);
       await hoverMessageElement(wrapper);
-      const controls = wrapper.querySelector('[class*="messageControls"]') || wrapper;
-      moreButton = [...controls.querySelectorAll('button')].find((b) => visible(b) && !b.disabled && /more/i.test(messageButtonLabel(b))) || null;
+      moreButton = [...wrapper.querySelectorAll('button')].find((b) => visible(b) && !b.disabled && /more/i.test(messageButtonLabel(b))) || null;
       if (!moreButton) await sleep(100);
     }
     if (!moreButton) {
