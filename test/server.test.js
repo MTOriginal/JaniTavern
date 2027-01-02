@@ -2114,10 +2114,10 @@ test('opens the latest chat for a synced character through /jani/open-chat', asy
     openCharacterChat: async (args) => {
       openCalls.push(args);
       return {
-        chatId: 'latest-1',
+        chatId: args.chatId || 'latest-1',
         characterId: args.characterId,
         characterName: 'Eri',
-        summary: 'Latest chat',
+        summary: args.chatId ? 'Linked chat' : 'Latest chat',
         updatedAt: '2026-12-30T12:00:00.000Z',
       };
     },
@@ -2148,6 +2148,18 @@ test('opens the latest chat for a synced character through /jani/open-chat', asy
     assert.equal(openEntry?.title, 'JanitorAI chat page opened');
     assert.equal(openEntry?.details.find((detail) => detail.label === 'Chat')?.value, 'Latest chat');
 
+    res = await open({ characterId: 'char-9', characterName: 'Eri', chatId: ' linked-7 ' });
+    assert.equal(res.status, 200);
+    const linkedPayload = await res.json();
+    assert.equal(linkedPayload.chatId, 'linked-7');
+    assert.equal(linkedPayload.created, false);
+    assert.equal(openCalls.length, 2);
+    assert.deepEqual(openCalls[1], { characterId: 'char-9', characterName: 'Eri', chatId: 'linked-7' });
+    const linkedEntry = consoleEntries.find((entry) => entry.kind === 'open-chat'
+      && entry.details.find((detail) => detail.label === 'JanitorAI chat')?.value === 'linked-7');
+    assert.equal(linkedEntry?.details.find((detail) => detail.label === 'Chat')?.value, 'Selected linked chat');
+    assert.equal(linkedEntry?.details.find((detail) => detail.label === 'Source')?.value, 'Chat switch in JaniTavern Extra');
+
     res = await open({});
     assert.equal(res.status, 400);
     assert.equal((await res.json()).error.code, 'INVALID_CHARACTER_ID');
@@ -2156,7 +2168,7 @@ test('opens the latest chat for a synced character through /jani/open-chat', asy
     assert.equal((await res.json()).error.code, 'INVALID_CHAT_ID');
     res = await fetch(`${base}/jani/open-chat`);
     assert.equal(res.status, 405);
-    assert.equal(openCalls.length, 1);
+    assert.equal(openCalls.length, 2);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

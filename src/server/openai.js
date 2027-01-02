@@ -1014,11 +1014,12 @@ export function createOpenAiServer({
           sendApiError(res, 400, 'chatId must be a non-empty string when provided.', { code: 'INVALID_CHAT_ID' });
           return;
         }
+        const requestedChatId = typeof body.chatId === 'string' ? body.chatId.trim() : '';
         try {
           const result = await openCharacterChat({
             characterId,
             characterName: typeof body.characterName === 'string' ? body.characterName : '',
-            chatId: body.chatId || null,
+            chatId: requestedChatId || null,
           });
           const payload = {
             ok: true,
@@ -1041,9 +1042,9 @@ export function createOpenAiServer({
             title: 'JanitorAI chat page opened',
             details: [
               { label: 'JanitorAI chat', value: payload.chatId ?? 'unknown' },
-              { label: 'Chat', value: payload.created ? 'New chat created' : 'Latest chat' },
+              { label: 'Chat', value: payload.created ? 'New chat created' : requestedChatId ? 'Selected linked chat' : 'Latest chat' },
               ...(payload.characterName ? [{ label: 'Bot', value: payload.characterName }] : []),
-              { label: 'Source', value: 'Open Chat Page in JaniTavern Extra' },
+              { label: 'Source', value: requestedChatId ? 'Chat switch in JaniTavern Extra' : 'Open Chat Page in JaniTavern Extra' },
             ],
           });
           sendJson(res, 200, payload);
