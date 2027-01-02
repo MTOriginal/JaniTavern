@@ -220,9 +220,9 @@ Outputs are written to `dist/`:
 
 | Command | Output |
 | --- | --- |
-| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.118.exe` |
-| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.118.exe` |
-| `npm run dist:zip` | `dist/JaniTavern-0.1.118-win-x64.zip` |
+| `npm run dist:installer` | `dist/JaniTavern-Setup-0.1.2.exe` |
+| `npm run dist:portable` | `dist/JaniTavern-Portable-0.1.2.exe` |
+| `npm run dist:zip` | `dist/JaniTavern-0.1.2-win-x64.zip` |
 
 The version in file names follows `package.json`. The app icon is `src/ui/icon.ico` (Windows/builder/installer) and `src/ui/icon.png` (window and UI favicon).
 
